@@ -1,4 +1,25 @@
+import Combine
 import SwiftUI
+import UIKit
+
+/// Lightweight event bus for triggering root-page scroll-to-top + refresh
+/// without mutating MainTabView's @State or causing sibling tabs to re-render.
+@MainActor
+final class TabRefreshBus: ObservableObject {
+    let discover = PassthroughSubject<Void, Never>()
+    let library = PassthroughSubject<Void, Never>()
+    let search = PassthroughSubject<Void, Never>()
+    let downloads = PassthroughSubject<Void, Never>()
+
+    func trigger(_ tab: AppTab) {
+        switch tab {
+        case .discover: discover.send()
+        case .library: library.send()
+        case .search: search.send()
+        case .downloads: downloads.send()
+        }
+    }
+}
 
 struct MainTabView: View {
     @EnvironmentObject private var appState: AppState
@@ -7,6 +28,7 @@ struct MainTabView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedTab: AppTab
+    @StateObject private var refreshBus = TabRefreshBus()
 
     // Independent NavigationPath per tab so switching tabs preserves state
     // and re-tapping the active tab pops to root (without refreshing) or refreshes only if already at root.
@@ -15,13 +37,9 @@ struct MainTabView: View {
     @State private var searchPath = NavigationPath()
     @State private var downloadsPath = NavigationPath()
 
-    @State private var discoverRefreshTrigger: Int = 0
-    @State private var libraryRefreshTrigger: Int = 0
-    @State private var searchRefreshTrigger: Int = 0
-    @State private var downloadsRefreshTrigger: Int = 0
-
     init(initialTab: AppTab = .discover) {
         _selectedTab = State(initialValue: initialTab)
+        UITabBar.appearance().isHidden = true
     }
 
     var body: some View {
@@ -29,35 +47,40 @@ struct MainTabView: View {
             FolioTheme.canvasBackground(for: colorScheme)
                 .ignoresSafeArea()
 
-            // Keep all 4 tabs alive in memory so switching tabs NEVER reloads or loses scroll position.
-            ZStack {
-                tabContainer(for: .discover) {
-                    NavigationStack(path: $discoverPath) {
-                        DiscoverView(rootRefreshTrigger: discoverRefreshTrigger)
-                            .folioRouteDestinations()
-                    }
+            // Native TabView keeps all 4 NavigationStacks alive in memory (no reload on switch)
+            // while cleanly isolating each tab's UINavigationController so sibling tabs can never bleed through.
+            TabView(selection: $selectedTab) {
+                NavigationStack(path: $discoverPath) {
+                    DiscoverView(refreshPublisher: refreshBus.discover)
+                        .folioRouteDestinations()
+                        .toolbar(.hidden, for: .tabBar)
                 }
+                .tag(AppTab.discover)
+                .toolbar(.hidden, for: .tabBar)
 
-                tabContainer(for: .library) {
-                    NavigationStack(path: $libraryPath) {
-                        LibraryView(rootRefreshTrigger: libraryRefreshTrigger)
-                            .folioRouteDestinations()
-                    }
+                NavigationStack(path: $libraryPath) {
+                    LibraryView(refreshPublisher: refreshBus.library)
+                        .folioRouteDestinations()
+                        .toolbar(.hidden, for: .tabBar)
                 }
+                .tag(AppTab.library)
+                .toolbar(.hidden, for: .tabBar)
 
-                tabContainer(for: .search) {
-                    NavigationStack(path: $searchPath) {
-                        SearchView(rootRefreshTrigger: searchRefreshTrigger)
-                            .folioRouteDestinations()
-                    }
+                NavigationStack(path: $searchPath) {
+                    SearchView(refreshPublisher: refreshBus.search)
+                        .folioRouteDestinations()
+                        .toolbar(.hidden, for: .tabBar)
                 }
+                .tag(AppTab.search)
+                .toolbar(.hidden, for: .tabBar)
 
-                tabContainer(for: .downloads) {
-                    NavigationStack(path: $downloadsPath) {
-                        DownloadsView(rootRefreshTrigger: downloadsRefreshTrigger)
-                            .folioRouteDestinations()
-                    }
+                NavigationStack(path: $downloadsPath) {
+                    DownloadsView(refreshPublisher: refreshBus.downloads)
+                        .folioRouteDestinations()
+                        .toolbar(.hidden, for: .tabBar)
                 }
+                .tag(AppTab.downloads)
+                .toolbar(.hidden, for: .tabBar)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -66,18 +89,9 @@ struct MainTabView: View {
                 downloadsCount: downloadStore.records.count,
                 onReselect: handleTabReselect
             )
+            .zIndex(100)
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
-    }
-
-    @ViewBuilder
-    private func tabContainer<Content: View>(for tab: AppTab, @ViewBuilder content: () -> Content) -> some View {
-        let isActive = selectedTab == tab
-        content()
-            .opacity(isActive ? 1 : 0)
-            .allowsHitTesting(isActive)
-            .accessibilityHidden(!isActive)
-            .zIndex(isActive ? 1 : 0)
     }
 
     private func handleTabReselect(_ tab: AppTab) {
@@ -88,7 +102,7 @@ struct MainTabView: View {
                     discoverPath = NavigationPath()
                 }
             } else {
-                discoverRefreshTrigger += 1
+                refreshBus.trigger(.discover)
             }
         case .library:
             if !libraryPath.isEmpty {
@@ -96,7 +110,7 @@ struct MainTabView: View {
                     libraryPath = NavigationPath()
                 }
             } else {
-                libraryRefreshTrigger += 1
+                refreshBus.trigger(.library)
             }
         case .search:
             if !searchPath.isEmpty {
@@ -104,7 +118,7 @@ struct MainTabView: View {
                     searchPath = NavigationPath()
                 }
             } else {
-                searchRefreshTrigger += 1
+                refreshBus.trigger(.search)
             }
         case .downloads:
             if !downloadsPath.isEmpty {
@@ -112,7 +126,7 @@ struct MainTabView: View {
                     downloadsPath = NavigationPath()
                 }
             } else {
-                downloadsRefreshTrigger += 1
+                refreshBus.trigger(.downloads)
             }
         }
     }
@@ -124,10 +138,13 @@ extension View {
             switch route {
             case .bookDetail(let id):
                 BookDetailView(bookId: id)
+                    .toolbar(.hidden, for: .tabBar)
             case .collection(let query):
                 BookCollectionView(query: query)
+                    .toolbar(.hidden, for: .tabBar)
             case .category(let kind):
                 CategoryBrowseView(kind: kind)
+                    .toolbar(.hidden, for: .tabBar)
             }
         }
     }

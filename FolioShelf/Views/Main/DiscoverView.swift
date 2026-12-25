@@ -1,13 +1,14 @@
+import Combine
 import SwiftUI
 
 struct DiscoverView: View {
-    var rootRefreshTrigger: Int = 0
+    let refreshPublisher: PassthroughSubject<Void, Never>
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var routeManager: NetworkRouteManager
     @Environment(\.colorScheme) private var colorScheme
 
-    @AppStorage("folioshelf.discover.count") private var discoverCount: Int = 12
+    @AppStorage("folioshelf.discover.count.v2") private var discoverCount: Int = 4
 
     @State private var discoverBooks: [BookSummary] = []
     @State private var recentBooks: [BookSummary] = []
@@ -106,7 +107,7 @@ struct DiscoverView: View {
             .refreshable {
                 await loadAll(forceRefresh: true)
             }
-            .onChange(of: rootRefreshTrigger) { _, _ in
+            .onReceive(refreshPublisher) {
                 withAnimation(.easeOut(duration: 0.25)) {
                     scrollProxy.scrollTo("DISCOVER_TOP", anchor: .top)
                 }
@@ -121,7 +122,7 @@ struct DiscoverView: View {
                     subtitle: "设置每次「灵感漫游」随机挑选的书籍数量",
                     unit: "本",
                     range: 1...60,
-                    presets: [6, 12, 20, 30, 40, 60],
+                    presets: [2, 4, 6, 8, 12, 20],
                     count: $discoverCount
                 )
                 .presentationDetents([.height(340)])

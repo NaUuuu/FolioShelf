@@ -17,7 +17,7 @@ struct SettingsView: View {
     @State private var statusIsError: Bool = false
     @State private var showCacheCleared: Bool = false
 
-    @AppStorage("folioshelf.discover.count") private var discoverCount: Int = 12
+    @AppStorage("folioshelf.discover.count.v2") private var discoverCount: Int = 4
     @AppStorage("folioshelf.category.randomPickCount") private var categoryRandomPickCount: Int = 5
 
     private var appVersionText: String {

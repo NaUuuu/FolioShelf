@@ -1,7 +1,8 @@
+import Combine
 import SwiftUI
 
 struct DownloadsView: View {
-    var rootRefreshTrigger: Int = 0
+    let refreshPublisher: PassthroughSubject<Void, Never>
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var downloadStore: DownloadHistoryStore
@@ -58,7 +59,7 @@ struct DownloadsView: View {
             .scrollIndicators(.hidden)
             .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
-            .onChange(of: rootRefreshTrigger) { _, _ in
+            .onReceive(refreshPublisher) {
                 withAnimation(.easeOut(duration: 0.25)) {
                     scrollProxy.scrollTo("DOWNLOADS_TOP", anchor: .top)
                 }

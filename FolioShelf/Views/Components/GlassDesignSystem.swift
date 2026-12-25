@@ -507,6 +507,7 @@ struct FloatingGlassTabBar: View {
                     .foregroundStyle(isSelected ? FolioTheme.accent : .secondary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
+                    .contentShape(Capsule())
                     .background {
                         if isSelected {
                             Capsule(style: .continuous)
@@ -540,6 +541,7 @@ struct FloatingGlassTabBar: View {
                     radius: 16, x: 0, y: 6
                 )
         }
+        .contentShape(Capsule())
         .padding(.horizontal, 20)
         .padding(.bottom, 6)
     }

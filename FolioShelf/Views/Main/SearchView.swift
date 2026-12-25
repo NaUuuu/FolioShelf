@@ -1,7 +1,8 @@
+import Combine
 import SwiftUI
 
 struct SearchView: View {
-    var rootRefreshTrigger: Int = 0
+    let refreshPublisher: PassthroughSubject<Void, Never>
 
     @EnvironmentObject private var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
@@ -95,7 +96,7 @@ struct SearchView: View {
             .onAppear {
                 loadRecentQueries()
             }
-            .onChange(of: rootRefreshTrigger) { _, _ in
+            .onReceive(refreshPublisher) {
                 withAnimation(.easeOut(duration: 0.25)) {
                     scrollProxy.scrollTo("SEARCH_TOP", anchor: .top)
                 }

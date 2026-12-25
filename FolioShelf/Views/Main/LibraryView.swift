@@ -1,7 +1,8 @@
+import Combine
 import SwiftUI
 
 struct LibraryView: View {
-    var rootRefreshTrigger: Int = 0
+    let refreshPublisher: PassthroughSubject<Void, Never>
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var routeManager: NetworkRouteManager
@@ -125,7 +126,7 @@ struct LibraryView: View {
             .refreshable {
                 await reloadBooks(forceRefresh: true)
             }
-            .onChange(of: rootRefreshTrigger) { _, _ in
+            .onReceive(refreshPublisher) {
                 withAnimation(.easeOut(duration: 0.25)) {
                     scrollProxy.scrollTo("LIBRARY_TOP", anchor: .top)
                 }
