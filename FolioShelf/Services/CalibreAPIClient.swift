@@ -1,0 +1,639 @@
+import Foundation
+import UIKit
+
+enum APIError: LocalizedError {
+    case notConfigured
+    case offline
+    case invalidURL
+    case unauthorized(String)
+    case httpStatus(Int, String)
+    case decodingError(String)
+    case networkError(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConfigured: return "请先配置服务器地址"
+        case .offline: return "无法连接到服务器，请检查局域网或外网地址"
+        case .invalidURL: return "服务器地址格式无效"
+        case .unauthorized(let msg): return msg.isEmpty ? "登录已过期或账号密码错误" : msg
+        case .httpStatus(let code, let msg): return msg.isEmpty ? "服务器返回错误 (\(code))" : msg
+        case .decodingError(let msg): return "数据解析失败：\(msg)"
+        case .networkError(let msg): return "网络请求失败：\(msg)"
+        }
+    }
+}
+
+private struct APIErrorEnvelope: Decodable {
+    struct Inner: Decodable {
+        let code: String?
+        let message: String?
+    }
+    let error: Inner?
+}
+
+final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate {
+    private let onProgress: @MainActor (Double) -> Void
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+
+    init(onProgress: @escaping @MainActor (Double) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func start(request: URLRequest, session: URLSession) async throws -> (URL, URLResponse) {
+        try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+            let task = session.downloadTask(with: request)
+            task.resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if totalBytesExpectedToWrite > 0 {
+            let progress = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+            let callback = onProgress
+            Task { @MainActor in
+                callback(progress)
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        // Move out of system temp immediately before this delegate returns
+        let tempCopy = FileManager.default.temporaryDirectory
+            .appendingPathComponent("folioshelf_dl_\(UUID().uuidString)")
+        do {
+            try FileManager.default.copyItem(at: location, to: tempCopy)
+            if let response = downloadTask.response {
+                continuation?.resume(returning: (tempCopy, response))
+            } else {
+                continuation?.resume(throwing: APIError.networkError("下载响应为空"))
+            }
+        } catch {
+            continuation?.resume(throwing: error)
+        }
+        continuation = nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            continuation?.resume(throwing: error)
+            continuation = nil
+        }
+    }
+}
+
+final class CalibreAPIClient {
+    private let routeManager: NetworkRouteManager
+    private let session: URLSession
+    private let cookieStorage: HTTPCookieStorage
+
+    private let imageMemoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 220
+        cache.totalCostLimit = 80 * 1024 * 1024
+        return cache
+    }()
+
+    private let coverDiskCacheURL: URL
+    private let authLock = NSLock()
+    private var authenticatedOrigin: String?
+    private var credentialsProvider: () -> (username: String, password: String)
+
+    init(routeManager: NetworkRouteManager,
+         credentialsProvider: @escaping () -> (username: String, password: String)) {
+        self.routeManager = routeManager
+        self.credentialsProvider = credentialsProvider
+
+        let storage = HTTPCookieStorage.shared
+        storage.cookieAcceptPolicy = .always
+        self.cookieStorage = storage
+
+        let cfg = URLSessionConfiguration.default
+        cfg.httpCookieStorage = storage
+        cfg.httpShouldSetCookies = true
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 180
+        cfg.requestCachePolicy = .useProtocolCachePolicy
+        self.session = URLSession(configuration: cfg)
+
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        self.coverDiskCacheURL = caches.appendingPathComponent("FolioShelfCovers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: coverDiskCacheURL, withIntermediateDirectories: true)
+    }
+
+    func invalidateAuthState() {
+        authLock.lock()
+        authenticatedOrigin = nil
+        authLock.unlock()
+    }
+
+    private func getAuthenticatedOrigin() -> String? {
+        authLock.lock()
+        defer { authLock.unlock() }
+        return authenticatedOrigin
+    }
+
+    private func setAuthenticatedOrigin(_ origin: String?) {
+        authLock.lock()
+        authenticatedOrigin = origin
+        authLock.unlock()
+    }
+
+    private func originKey(for baseURL: URL) -> String {
+        "\(baseURL.scheme ?? "http")://\(baseURL.host ?? ""):\(baseURL.port ?? 80)"
+    }
+
+    private func currentBaseURL() async throws -> URL {
+        let route = await routeManager.resolveRoute(force: false)
+        switch route {
+        case .lan(let url), .wan(let url):
+            return url
+        case .unconfigured:
+            throw APIError.notConfigured
+        case .offline, .detecting:
+            let retried = await routeManager.resolveRoute(force: true)
+            if let url = retried.url { return url }
+            throw APIError.offline
+        }
+    }
+
+    private func buildURL(baseURL: URL, path: String, queryItems: [URLQueryItem] = []) throws -> URL {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw APIError.invalidURL
+        }
+        let cleanPath = path.hasPrefix("/") ? path : "/" + path
+        // Separate existing query string if path already contains one (e.g. cover_url with ?c=...)
+        if let qIdx = cleanPath.firstIndex(of: "?") {
+            let pathPart = String(cleanPath[..<qIdx])
+            let queryPart = String(cleanPath[cleanPath.index(after: qIdx)...])
+            components.path = (components.path == "/" ? "" : components.path) + pathPart
+            var existing = URLComponents(string: "http://placeholder?" + queryPart)?.queryItems ?? []
+            existing.append(contentsOf: queryItems)
+            if !existing.isEmpty { components.queryItems = existing }
+        } else {
+            components.path = (components.path == "/" ? "" : components.path) + cleanPath
+            if !queryItems.isEmpty { components.queryItems = queryItems }
+        }
+        guard let finalURL = components.url else {
+            throw APIError.invalidURL
+        }
+        return finalURL
+    }
+
+    // MARK: - Auth
+
+    func login(username: String, password: String, baseURL explicitBaseURL: URL? = nil) async throws -> UserInfo {
+        let baseURL: URL
+        if let explicitBaseURL {
+            baseURL = explicitBaseURL
+        } else {
+            baseURL = try await currentBaseURL()
+        }
+
+        // 1. Obtain CSRF token
+        let csrfURL = try buildURL(baseURL: baseURL, path: "/api/v1/auth/csrf")
+        var csrfReq = URLRequest(url: csrfURL)
+        csrfReq.httpMethod = "GET"
+        csrfReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        csrfReq.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+
+        let (csrfData, csrfResp) = try await session.data(for: csrfReq)
+        guard let httpCsrf = csrfResp as? HTTPURLResponse, (200...299).contains(httpCsrf.statusCode) else {
+            throw APIError.networkError("无法获取登录令牌")
+        }
+        let csrfToken = (try? JSONDecoder().decode(CSRFResponse.self, from: csrfData).csrfToken) ?? ""
+
+        // 2. If username is blank, check anonymous browsing via /auth/me
+        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let me = try await fetchMeDirect(baseURL: baseURL)
+            setAuthenticatedOrigin(originKey(for: baseURL))
+            return me
+        }
+
+        // 3. POST /api/v1/auth/login
+        let loginURL = try buildURL(baseURL: baseURL, path: "/api/v1/auth/login")
+        var req = URLRequest(url: loginURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+        if !csrfToken.isEmpty {
+            req.setValue(csrfToken, forHTTPHeaderField: "X-CSRFToken")
+        }
+        let body: [String: Any] = [
+            "username": username,
+            "password": password,
+            "remember": true
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("无效的服务器响应")
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            let msg = parseErrorMessage(from: data) ?? "用户名或密码错误"
+            throw APIError.unauthorized(msg)
+        }
+        if http.statusCode == 429 {
+            throw APIError.httpStatus(429, "登录尝试过于频繁，请稍后再试")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw APIError.httpStatus(http.statusCode, parseErrorMessage(from: data) ?? "")
+        }
+
+        let user = try JSONDecoder().decode(UserInfo.self, from: data)
+        setAuthenticatedOrigin(originKey(for: baseURL))
+        return user
+    }
+
+    func fetchMe() async throws -> UserInfo {
+        try await requestJSON(path: "/api/v1/auth/me")
+    }
+
+    private func fetchMeDirect(baseURL: URL) async throws -> UserInfo {
+        let url = try buildURL(baseURL: baseURL, path: "/api/v1/auth/me")
+        var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.networkError("服务器无响应")
+        }
+        if http.statusCode == 401 {
+            throw APIError.unauthorized("服务器需要账号登录")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw APIError.httpStatus(http.statusCode, parseErrorMessage(from: data) ?? "")
+        }
+        return try JSONDecoder().decode(UserInfo.self, from: data)
+    }
+
+    private func ensureAuthenticated(for baseURL: URL) async throws {
+        let origin = originKey(for: baseURL)
+        if getAuthenticatedOrigin() == origin { return }
+        let creds = credentialsProvider()
+        if !creds.username.isEmpty {
+            _ = try await login(username: creds.username, password: creds.password, baseURL: baseURL)
+        } else {
+            // Try anonymous access
+            _ = try? await fetchMeDirect(baseURL: baseURL)
+            setAuthenticatedOrigin(origin)
+        }
+    }
+
+    func logout() async {
+        if let baseURL = await routeManager.activeRoute.url,
+           let url = try? buildURL(baseURL: baseURL, path: "/api/v1/auth/logout") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+            _ = try? await session.data(for: req)
+        }
+        setAuthenticatedOrigin(nil)
+        if let cookies = cookieStorage.cookies {
+            for cookie in cookies {
+                cookieStorage.deleteCookie(cookie)
+            }
+        }
+    }
+
+    // MARK: - Generic Request with Auto Failover & Auto Re-auth
+
+    private func performRawRequest(
+        path: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem] = [],
+        jsonBody: Data? = nil,
+        allowRetryAuth: Bool = true,
+        allowFailover: Bool = true
+    ) async throws -> (Data, HTTPURLResponse, URL) {
+        let baseURL = try await currentBaseURL()
+        try await ensureAuthenticated(for: baseURL)
+
+        let url = try buildURL(baseURL: baseURL, path: path, queryItems: queryItems)
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+
+        if let jsonBody {
+            req.httpBody = jsonBody
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if method != "GET" {
+                if let csrf = await fetchCSRFToken(baseURL: baseURL) {
+                    req.setValue(csrf, forHTTPHeaderField: "X-CSRFToken")
+                }
+            }
+        }
+
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                throw APIError.networkError("无效响应")
+            }
+
+            if http.statusCode == 401 && allowRetryAuth {
+                setAuthenticatedOrigin(nil)
+                let creds = credentialsProvider()
+                if !creds.username.isEmpty {
+                    _ = try await login(username: creds.username, password: creds.password, baseURL: baseURL)
+                    return try await performRawRequest(
+                        path: path, method: method, queryItems: queryItems,
+                        jsonBody: jsonBody, allowRetryAuth: false, allowFailover: allowFailover
+                    )
+                }
+                throw APIError.unauthorized(parseErrorMessage(from: data) ?? "登录已失效")
+            }
+
+            guard (200...299).contains(http.statusCode) else {
+                throw APIError.httpStatus(http.statusCode, parseErrorMessage(from: data) ?? "")
+            }
+            return (data, http, baseURL)
+        } catch let error as APIError {
+            throw error
+        } catch {
+            // If we were on LAN and hit a transport failure, attempt seamless WAN failover
+            let wasLAN = await routeManager.activeRoute.isLAN
+            if allowFailover && wasLAN {
+                let nextRoute = await routeManager.failoverToWANIfAvailable()
+                if nextRoute.isConnected {
+                    return try await performRawRequest(
+                        path: path, method: method, queryItems: queryItems,
+                        jsonBody: jsonBody, allowRetryAuth: allowRetryAuth, allowFailover: false
+                    )
+                }
+            }
+            throw APIError.networkError(error.localizedDescription)
+        }
+    }
+
+    private func fetchCSRFToken(baseURL: URL) async -> String? {
+        guard let url = try? buildURL(baseURL: baseURL, path: "/api/v1/auth/csrf") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let parsed = try? JSONDecoder().decode(CSRFResponse.self, from: data) else {
+            return nil
+        }
+        return parsed.csrfToken
+    }
+
+    private func requestJSON<T: Decodable>(
+        path: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem] = [],
+        jsonBody: Data? = nil
+    ) async throws -> T {
+        let (data, _, _) = try await performRawRequest(
+            path: path, method: method, queryItems: queryItems, jsonBody: jsonBody
+        )
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw APIError.decodingError(error.localizedDescription)
+        }
+    }
+
+    private func parseErrorMessage(from data: Data) -> String? {
+        if let env = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data),
+           let msg = env.error?.message, !msg.isEmpty {
+            return msg
+        }
+        return nil
+    }
+
+    // MARK: - Catalog & Discover Endpoints
+
+    func fetchBooks(
+        page: Int = 1,
+        perPage: Int = 30,
+        sort: BookSortOption = .newest,
+        filter: String? = nil,
+        search: String? = nil,
+        authorId: Int? = nil,
+        seriesId: Int? = nil,
+        tagId: Int? = nil,
+        publisherId: Int? = nil,
+        languageCode: String? = nil,
+        ratingId: Int? = nil,
+        format: String? = nil
+    ) async throws -> BookListResponse {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "page", value: String(page)),
+            URLQueryItem(name: "per_page", value: String(perPage)),
+            URLQueryItem(name: "sort", value: sort.rawValue)
+        ]
+        if let filter, !filter.isEmpty, filter != "all" {
+            items.append(URLQueryItem(name: "filter", value: filter))
+        }
+        if let search, !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "search", value: search.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        if let authorId { items.append(URLQueryItem(name: "author", value: String(authorId))) }
+        if let seriesId { items.append(URLQueryItem(name: "series", value: String(seriesId))) }
+        if let tagId { items.append(URLQueryItem(name: "tag", value: String(tagId))) }
+        if let publisherId { items.append(URLQueryItem(name: "publisher", value: String(publisherId))) }
+        if let languageCode, !languageCode.isEmpty { items.append(URLQueryItem(name: "language", value: languageCode)) }
+        if let ratingId { items.append(URLQueryItem(name: "rating", value: String(ratingId))) }
+        if let format, !format.isEmpty { items.append(URLQueryItem(name: "format", value: format)) }
+
+        return try await requestJSON(path: "/api/v1/books", queryItems: items)
+    }
+
+    func fetchBookDetail(id: Int) async throws -> BookDetail {
+        try await requestJSON(path: "/api/v1/books/\(id)")
+    }
+
+    // MARK: - Browse Categories & Shelves
+
+    func fetchBrowseEntities(
+        kind: BrowseCategoryKind,
+        query: String? = nil,
+        offset: Int = 0,
+        limit: Int = 80
+    ) async throws -> BrowseListResponse {
+        var items: [URLQueryItem] = []
+        if kind.supportsServerPaging {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+            items.append(URLQueryItem(name: "offset", value: String(offset)))
+            if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                items.append(URLQueryItem(name: "q", value: query.trimmingCharacters(in: .whitespacesAndNewlines)))
+            }
+        }
+        return try await requestJSON(path: kind.apiPath, queryItems: items)
+    }
+
+    func fetchShelves() async throws -> [ShelfItem] {
+        let resp: ShelfListResponse = try await requestJSON(path: "/api/v1/shelves")
+        return resp.items
+    }
+
+    func fetchShelfBooks(shelfId: Int, page: Int = 1, perPage: Int = 30, sort: String = "stored") async throws -> BookListResponse {
+        try await requestJSON(
+            path: "/api/v1/shelves/\(shelfId)",
+            queryItems: [
+                URLQueryItem(name: "page", value: String(page)),
+                URLQueryItem(name: "per_page", value: String(perPage)),
+                URLQueryItem(name: "sort", value: sort)
+            ]
+        )
+    }
+
+    func fetchMagicShelves() async throws -> [MagicShelfItem] {
+        let resp: MagicShelfListResponse = try await requestJSON(path: "/api/v1/magicshelves")
+        return resp.items
+    }
+
+    func fetchMagicShelfBooks(shelfId: Int, page: Int = 1, perPage: Int = 30, sort: BookSortOption = .newest) async throws -> BookListResponse {
+        try await requestJSON(
+            path: "/api/v1/magicshelf/\(shelfId)",
+            queryItems: [
+                URLQueryItem(name: "page", value: String(page)),
+                URLQueryItem(name: "per_page", value: String(perPage)),
+                URLQueryItem(name: "sort", value: sort.rawValue)
+            ]
+        )
+    }
+
+    // MARK: - Search
+
+    func fetchSearchOptions() async throws -> SearchOptionsResponse {
+        try await requestJSON(path: "/api/v1/search/options")
+    }
+
+    func advancedSearch(_ payload: AdvancedSearchPayload) async throws -> BookListResponse {
+        let body = try JSONEncoder().encode(payload)
+        return try await requestJSON(path: "/api/v1/search/advanced", method: "POST", jsonBody: body)
+    }
+
+    // MARK: - Authenticated Cover Loading with Memory + Disk Cache
+
+    func cachedCoverImage(for relativePath: String) -> UIImage? {
+        if let mem = imageMemoryCache.object(forKey: relativePath as NSString) {
+            return mem
+        }
+        let diskFile = diskCacheFile(for: relativePath)
+        if let data = try? Data(contentsOf: diskFile), let img = UIImage(data: data) {
+            imageMemoryCache.setObject(img, forKey: relativePath as NSString)
+            return img
+        }
+        return nil
+    }
+
+    func loadCoverImage(relativePath: String) async -> (UIImage?, Data?) {
+        if let mem = imageMemoryCache.object(forKey: relativePath as NSString) {
+            let diskData = try? Data(contentsOf: diskCacheFile(for: relativePath))
+            return (mem, diskData ?? mem.jpegData(compressionQuality: 0.82))
+        }
+        let diskFile = diskCacheFile(for: relativePath)
+        if let data = try? Data(contentsOf: diskFile), let img = UIImage(data: data) {
+            imageMemoryCache.setObject(img, forKey: relativePath as NSString)
+            return (img, data)
+        }
+
+        do {
+            let (data, _, _) = try await performRawRequest(path: relativePath)
+            if let img = UIImage(data: data) {
+                imageMemoryCache.setObject(img, forKey: relativePath as NSString)
+                try? data.write(to: diskFile, options: .atomic)
+                return (img, data)
+            }
+        } catch {
+            return (nil, nil)
+        }
+        return (nil, nil)
+    }
+
+    func clearCoverCache() {
+        imageMemoryCache.removeAllObjects()
+        try? FileManager.default.removeItem(at: coverDiskCacheURL)
+        try? FileManager.default.createDirectory(at: coverDiskCacheURL, withIntermediateDirectories: true)
+    }
+
+    private func diskCacheFile(for key: String) -> URL {
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return coverDiskCacheURL.appendingPathComponent(String(hash, radix: 16) + ".img")
+    }
+
+    // MARK: - Book File Download with Live Progress
+
+    func downloadBook(
+        downloadPath: String,
+        fallbackFileName: String,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> (tempURL: URL, suggestedFileName: String) {
+        let baseURL = try await currentBaseURL()
+        try await ensureAuthenticated(for: baseURL)
+
+        let url = try buildURL(baseURL: baseURL, path: downloadPath)
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+
+        let delegate = DownloadProgressDelegate(onProgress: onProgress)
+        let cfg = URLSessionConfiguration.default
+        cfg.httpCookieStorage = cookieStorage
+        cfg.httpShouldSetCookies = true
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 600
+        let dlSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { dlSession.finishTasksAndInvalidate() }
+
+        let (tempURL, response) = try await delegate.start(request: req, session: dlSession)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 {
+                try? FileManager.default.removeItem(at: tempURL)
+                setAuthenticatedOrigin(nil)
+                let creds = credentialsProvider()
+                if !creds.username.isEmpty {
+                    _ = try await login(username: creds.username, password: creds.password, baseURL: baseURL)
+                    return try await downloadBook(downloadPath: downloadPath, fallbackFileName: fallbackFileName, onProgress: onProgress)
+                }
+                throw APIError.unauthorized("下载需要重新登录")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                try? FileManager.default.removeItem(at: tempURL)
+                throw APIError.httpStatus(http.statusCode, "下载失败 (\(http.statusCode))")
+            }
+            let fileName = Self.extractFileName(from: http) ?? fallbackFileName
+            return (tempURL, fileName)
+        }
+        return (tempURL, fallbackFileName)
+    }
+
+    private static func extractFileName(from response: HTTPURLResponse) -> String? {
+        if let disposition = response.value(forHTTPHeaderField: "Content-Disposition") {
+            // Prefer RFC 5987 filename*=UTF-8''...
+            if let range = disposition.range(of: "filename*=UTF-8''", options: .caseInsensitive) {
+                let tail = String(disposition[range.upperBound...])
+                let raw = tail.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? tail
+                if let decoded = raw.removingPercentEncoding, !decoded.isEmpty {
+                    return decoded
+                }
+            }
+            if let range = disposition.range(of: "filename=", options: .caseInsensitive) {
+                let tail = String(disposition[range.upperBound...])
+                let raw = tail.components(separatedBy: ";").first?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \"'")) ?? ""
+                if let decoded = raw.removingPercentEncoding, !decoded.isEmpty {
+                    return decoded
+                }
+                if !raw.isEmpty { return raw }
+            }
+        }
+        if let suggested = response.suggestedFilename, !suggested.isEmpty, suggested != "Unknown" {
+            return suggested
+        }
+        return nil
+    }
+}
