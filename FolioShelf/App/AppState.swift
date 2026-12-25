@@ -75,7 +75,7 @@ final class AppState: ObservableObject {
     }
 
     func saveAndConnect(lanURL: String, wanURL: String, username: String, password: String, preference: RoutePreference) async -> String? {
-        var newConfig = ServerConfig(
+        let newConfig = ServerConfig(
             lanURLString: lanURL.trimmingCharacters(in: .whitespacesAndNewlines),
             wanURLString: wanURL.trimmingCharacters(in: .whitespacesAndNewlines),
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),

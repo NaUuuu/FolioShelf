@@ -152,7 +152,7 @@ actor RecommendationEngine {
 
         for (bookId, candidate) in candidates {
             let sources = hitSources[bookId] ?? []
-            let candTags = Set(candidate.tags.map { $0.name.lowercased() })
+            let candTags = Set(candidate.tags.map { $0.lowercased() })
             let sharedTags = targetTags.intersection(candTags)
 
             // 1. IDF-weighted tag similarity (dominant signal)

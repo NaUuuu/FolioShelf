@@ -553,19 +553,18 @@ struct RecommendedBook: Identifiable, Hashable {
 
 struct BookCollectionQuery: Hashable, Identifiable {
     var id: String {
-        [
-            title,
-            filter ?? "",
-            authorId.map(String.init) ?? "",
-            seriesId.map(String.init) ?? "",
-            tagId.map(String.init) ?? "",
-            publisherId.map(String.init) ?? "",
-            languageCode ?? "",
-            ratingId.map(String.init) ?? "",
-            format ?? "",
-            shelfId.map(String.init) ?? "",
-            magicShelfId.map(String.init) ?? ""
-        ].joined(separator: "|")
+        var parts: [String] = [title]
+        parts.append(filter ?? "")
+        parts.append(authorId.map { String($0) } ?? "")
+        parts.append(seriesId.map { String($0) } ?? "")
+        parts.append(tagId.map { String($0) } ?? "")
+        parts.append(publisherId.map { String($0) } ?? "")
+        parts.append(languageCode ?? "")
+        parts.append(ratingId.map { String($0) } ?? "")
+        parts.append(format ?? "")
+        parts.append(shelfId.map { String($0) } ?? "")
+        parts.append(magicShelfId.map { String($0) } ?? "")
+        return parts.joined(separator: "|")
     }
 
     var title: String
