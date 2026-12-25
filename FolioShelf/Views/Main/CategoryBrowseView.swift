@@ -1,5 +1,11 @@
 import SwiftUI
 
+private struct CategoryIndexSection: Identifiable {
+    let key: String
+    let items: [BrowseEntity]
+    var id: String { key }
+}
+
 struct CategoryBrowseView: View {
     let kind: BrowseCategoryKind
 
@@ -11,137 +17,439 @@ struct CategoryBrowseView: View {
     @State private var magicShelves: [MagicShelfItem] = []
     @State private var searchText: String = ""
     @State private var isLoading: Bool = false
-    @State private var isLoadingMore: Bool = false
-    @State private var nextOffset: Int? = nil
-    @State private var totalCount: Int? = nil
     @State private var errorMessage: String?
-    @State private var selectedCollection: BookCollectionQuery?
-    @State private var searchTask: Task<Void, Never>?
+
+    // Random pick state
+    @State private var randomPickedEntity: BrowseEntity?
+    @State private var randomPickedShelf: ShelfItem?
+    @State private var randomPickedMagicShelf: MagicShelfItem?
+
+    // Scrubbing index bar state
+    @State private var activeScrubKey: String?
 
     private var filteredEntities: [BrowseEntity] {
-        guard !kind.supportsServerPaging else { return entities }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return entities }
         return entities.filter { $0.name.lowercased().contains(q) }
     }
 
+    private var supportsSectionIndex: Bool {
+        switch kind {
+        case .authors, .series, .tags, .publishers, .languages:
+            return true
+        case .formats, .ratings, .shelves, .magicShelves:
+            return false
+        }
+    }
+
+    private var groupedSections: [CategoryIndexSection] {
+        guard supportsSectionIndex else { return [] }
+        var buckets: [String: [BrowseEntity]] = [:]
+        for item in filteredEntities {
+            let key = IndexSectionClassifier.sectionKey(for: item.name)
+            buckets[key, default: []].append(item)
+        }
+        let sortedKeys = buckets.keys.sorted { lhs, rhs in
+            let r1 = IndexSectionClassifier.sortOrderRank(for: lhs)
+            let r2 = IndexSectionClassifier.sortOrderRank(for: rhs)
+            if r1 != r2 { return r1 < r2 }
+            return lhs < rhs
+        }
+        return sortedKeys.map { key in
+            CategoryIndexSection(key: key, items: buckets[key] ?? [])
+        }
+    }
+
+    private var hasAnyItems: Bool {
+        switch kind {
+        case .shelves: return !shelves.isEmpty
+        case .magicShelves: return !magicShelves.isEmpty
+        default: return !filteredEntities.isEmpty
+        }
+    }
+
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 12) {
-                if kind != .shelves && kind != .magicShelves {
-                    searchField
-                }
-
-                if let errorMessage, entities.isEmpty && shelves.isEmpty && magicShelves.isEmpty {
-                    VStack(spacing: 12) {
-                        Text(errorMessage)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Button("重试") {
-                            Task { await reload() }
+        ScrollViewReader { scrollProxy in
+            ZStack(alignment: .trailing) {
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        if kind != .shelves && kind != .magicShelves {
+                            searchAndRandomBar
+                        } else if hasAnyItems {
+                            randomOnlyBar
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .liquidGlassCapsule(isSelected: true)
+
+                        randomSpotlightCard
+
+                        if let errorMessage, !hasAnyItems {
+                            VStack(spacing: 12) {
+                                Text(errorMessage)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Button("重试") {
+                                    Task { await reload(forceRefresh: true) }
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .liquidGlassCapsule(isSelected: true)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .liquidGlassCard(cornerRadius: 20, padding: 20)
+                            .padding(.horizontal, 20)
+                        } else if isLoading && !hasAnyItems {
+                            ProgressView("正在加载\(kind.title)…")
+                                .padding(.vertical, 60)
+                        } else {
+                            switch kind {
+                            case .shelves:
+                                shelvesList
+                            case .magicShelves:
+                                magicShelvesList
+                            default:
+                                if supportsSectionIndex && groupedSections.count > 1 {
+                                    indexedEntitiesList
+                                } else if kind == .series {
+                                    flatSeriesList(filteredEntities)
+                                } else {
+                                    flatGenericList(filteredEntities)
+                                }
+                            }
+                        }
                     }
-                    .frame(maxWidth: .infinity)
-                    .liquidGlassCard(cornerRadius: 20, padding: 20)
-                    .padding(.horizontal, 20)
-                } else if isLoading && entities.isEmpty && shelves.isEmpty && magicShelves.isEmpty {
-                    ProgressView("正在加载\(kind.title)…")
-                        .padding(.vertical, 60)
-                } else {
-                    switch kind {
-                    case .shelves:
-                        shelvesList
-                    case .magicShelves:
-                        magicShelvesList
-                    case .series:
-                        seriesList
-                    default:
-                        genericEntitiesList
-                    }
+                    .padding(.top, 8)
+                    .padding(.trailing, shouldShowIndexBar ? 26 : 0)
+                    .padding(.bottom, 108)
+                }
+                .scrollIndicators(.hidden)
+
+                // Multilingual vertical index scrubbing bar (Pinyin / English / Kana / Hangul / #)
+                if shouldShowIndexBar {
+                    indexScrubBar(scrollProxy: scrollProxy)
                 }
 
-                if isLoadingMore {
-                    ProgressView()
-                        .padding(.vertical, 16)
+                // Floating center glass magnifier bubble while dragging the index bar
+                if let activeScrubKey {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Text(activeScrubKey)
+                                .font(.system(size: 38, weight: .bold, design: .rounded))
+                                .foregroundStyle(FolioTheme.accent)
+                                .frame(width: 78, height: 78)
+                                .liquidGlassCard(cornerRadius: 22, padding: 0)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.88)))
                 }
             }
-            .padding(.top, 10)
-            .padding(.bottom, 108)
-        }
-        .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
-        .navigationTitle(kind.title)
-        .navigationBarTitleDisplayMode(.large)
-        .navigationDestination(item: $selectedCollection) { query in
-            BookCollectionView(query: query)
-        }
-        .refreshable {
-            await reload()
-        }
-        .task {
-            if entities.isEmpty && shelves.isEmpty && magicShelves.isEmpty {
-                await reload()
+            .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
+            .navigationTitle(kind.title)
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                if hasAnyItems {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            pickRandomItem()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "dice.fill")
+                                    .font(.caption.weight(.semibold))
+                                Text("随机")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(FolioTheme.accent)
+                        }
+                    }
+                }
             }
-        }
-        .onChange(of: searchText) { _, newValue in
-            guard kind.supportsServerPaging else { return }
-            searchTask?.cancel()
-            searchTask = Task {
-                try? await Task.sleep(nanoseconds: 320_000_000)
-                guard !Task.isCancelled else { return }
-                await reload(query: newValue)
+            .refreshable {
+                await reload(forceRefresh: true)
+            }
+            .task {
+                if entities.isEmpty && shelves.isEmpty && magicShelves.isEmpty {
+                    await reload(forceRefresh: false)
+                }
             }
         }
     }
 
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("筛选\(kind.title)…", text: $searchText)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            if !searchText.isEmpty {
+    private var shouldShowIndexBar: Bool {
+        supportsSectionIndex && groupedSections.count > 2
+    }
+
+    // MARK: - Search + Random Pick Bar
+
+    private var searchAndRandomBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("筛选\(kind.title)（共 \(entities.count) 项）…", text: $searchText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .liquidGlassCapsule()
+
+            if hasAnyItems {
                 Button {
-                    searchText = ""
+                    pickRandomItem()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "dice.fill")
+                            .font(.caption.weight(.semibold))
+                        Text("随机")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .liquidGlassCapsule(isSelected: true)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private var randomOnlyBar: some View {
+        HStack {
+            Text("共 \(kind == .shelves ? shelves.count : magicShelves.count) 个书架")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                pickRandomItem()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "dice.fill")
+                        .font(.caption.weight(.semibold))
+                    Text("随机抽一个")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule(isSelected: true)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 20)
+    }
+
+    // MARK: - Random Pick Spotlight Card
+
+    @ViewBuilder
+    private var randomSpotlightCard: some View {
+        if let picked = randomPickedEntity {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("随机抽中", systemImage: "sparkles")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(FolioTheme.accent)
+                    Spacer()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            randomPickedEntity = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 12) {
+                    if kind == .series {
+                        BookCoverView(
+                            coverPath: picked.coverUrl,
+                            title: picked.name,
+                            author: "",
+                            cornerRadius: 8,
+                            alignment: .center
+                        )
+                        .frame(width: 44, height: 66)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(picked.name)
+                            .font(.system(.headline, design: .serif, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("\(kind.title) · 共 \(picked.count) 本书")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 10) {
+                    NavigationLink(value: AppRoute.collection(queryFor(picked))) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "book.pages.fill")
+                            Text("立即查看")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(isSelected: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        pickRandomItem()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "dice.fill")
+                            Text("再抽一个")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .liquidGlassCard(cornerRadius: 20, padding: 14)
+            .padding(.horizontal, 20)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        } else if let shelf = randomPickedShelf {
+            randomShelfBanner(
+                title: shelf.name,
+                subtitle: "\(shelf.count) 本书",
+                route: .collection(BookCollectionQuery(title: shelf.name, subtitle: "\(shelf.count) 本书", defaultSort: .newest, shelfId: shelf.id))
+            )
+        } else if let magic = randomPickedMagicShelf {
+            randomShelfBanner(
+                title: "\(magic.icon) \(magic.name)",
+                subtitle: "智能书架",
+                route: .collection(BookCollectionQuery(title: magic.name, subtitle: "智能书架", defaultSort: .newest, magicShelfId: magic.id))
+            )
+        }
+    }
+
+    private func randomShelfBanner(title: String, subtitle: String, route: AppRoute) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("随机抽中", systemImage: "sparkles")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(FolioTheme.accent)
+                Spacer()
+                Button {
+                    withAnimation {
+                        randomPickedShelf = nil
+                        randomPickedMagicShelf = nil
+                    }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
             }
+            Text(title)
+                .font(.system(.headline, design: .serif, weight: .bold))
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                NavigationLink(value: route) {
+                    Text("立即查看")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .liquidGlassCapsule(isSelected: true)
+                }
+                .buttonStyle(.plain)
+                Button {
+                    pickRandomItem()
+                } label: {
+                    Text("再抽一个")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .liquidGlassCapsule()
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .liquidGlassCapsule()
+        .liquidGlassCard(cornerRadius: 20, padding: 14)
         .padding(.horizontal, 20)
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 
-    private var seriesList: some View {
-        LazyVStack(spacing: 10) {
-            ForEach(filteredEntities) { entity in
-                Button {
-                    FolioHaptics.light()
-                    selectedCollection = queryFor(entity)
-                } label: {
-                    HStack(spacing: 14) {
+    // MARK: - Indexed Entities List
+
+    private var indexedEntitiesList: some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            ForEach(groupedSections) { section in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(section.key)
+                            .font(.system(.subheadline, design: .rounded, weight: .bold))
+                            .foregroundStyle(FolioTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(FolioTheme.accent.opacity(0.13)))
+                        Text("\(section.items.count) 项")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 20)
+                    .id("SECTION_\(section.key)")
+
+                    if kind == .series {
+                        flatSeriesList(section.items)
+                    } else {
+                        flatGenericList(section.items)
+                    }
+                }
+            }
+        }
+    }
+
+    private func flatSeriesList(_ list: [BrowseEntity]) -> some View {
+        LazyVStack(spacing: 9) {
+            ForEach(list) { entity in
+                NavigationLink(value: AppRoute.collection(queryFor(entity))) {
+                    HStack(spacing: 12) {
                         BookCoverView(
                             coverPath: entity.coverUrl,
                             title: entity.name,
                             author: "",
-                            cornerRadius: 8
+                            cornerRadius: 7,
+                            alignment: .center
                         )
-                        .frame(width: 44)
+                        .frame(width: 42, height: 63)
 
                         VStack(alignment: .leading, spacing: 3) {
                             Text(entity.name)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                             Text("\(entity.count) 本书")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -151,29 +459,25 @@ struct CategoryBrowseView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(12)
-                    .liquidGlassCard(cornerRadius: 18, padding: 0)
+                    .padding(11)
+                    .liquidGlassCard(cornerRadius: 16, padding: 0)
                 }
                 .buttonStyle(.plain)
-                .onAppear { loadMoreIfNeeded(entity) }
             }
         }
         .padding(.horizontal, 20)
     }
 
-    private var genericEntitiesList: some View {
-        LazyVStack(spacing: 9) {
-            ForEach(filteredEntities) { entity in
-                Button {
-                    FolioHaptics.light()
-                    selectedCollection = queryFor(entity)
-                } label: {
+    private func flatGenericList(_ list: [BrowseEntity]) -> some View {
+        LazyVStack(spacing: 8) {
+            ForEach(list) { entity in
+                NavigationLink(value: AppRoute.collection(queryFor(entity))) {
                     HStack(spacing: 12) {
                         Image(systemName: kind.systemImage)
-                            .font(.subheadline)
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(FolioTheme.accent)
                             .frame(width: 28, height: 28)
-                            .background(Circle().fill(FolioTheme.accent.opacity(0.14)))
+                            .background(Circle().fill(FolioTheme.accent.opacity(0.13)))
 
                         Text(entity.name)
                             .font(.subheadline.weight(.medium))
@@ -186,24 +490,81 @@ struct CategoryBrowseView: View {
                         Text("\(entity.count)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(Color.secondary.opacity(0.11)))
 
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .liquidGlassCard(cornerRadius: 16, padding: 0)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 11)
+                    .liquidGlassCard(cornerRadius: 15, padding: 0)
                 }
                 .buttonStyle(.plain)
-                .onAppear { loadMoreIfNeeded(entity) }
             }
         }
         .padding(.horizontal, 20)
     }
+
+    // MARK: - Vertical Multilingual Scrubbing Bar
+
+    private func indexScrubBar(scrollProxy: ScrollViewProxy) -> some View {
+        let keys = groupedSections.map(\.key)
+        return GeometryReader { geo in
+            let height = geo.size.height
+            let itemCount = max(1, keys.count)
+            VStack(spacing: 0) {
+                ForEach(keys, id: \.self) { key in
+                    Text(key)
+                        .font(.system(size: keys.count > 26 ? 9.5 : 10.5, weight: activeScrubKey == key ? .heavy : .semibold, design: .rounded))
+                        .foregroundStyle(activeScrubKey == key ? FolioTheme.accent : .secondary)
+                        .frame(width: 22, height: max(12, min(20, height / CGFloat(itemCount))))
+                        .scaleEffect(activeScrubKey == key ? 1.25 : 1.0)
+                }
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(FolioTheme.borderGradient(for: colorScheme), lineWidth: 0.5)
+                    )
+            )
+            .frame(maxHeight: .infinity, alignment: .center)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let totalH = CGFloat(keys.count) * max(12, min(20, height / CGFloat(itemCount)))
+                        let topOffset = max(0, (height - totalH) / 2.0)
+                        let relativeY = value.location.y - topOffset
+                        let ratio = min(max(0, relativeY / max(1, totalH)), 0.999)
+                        let idx = Int(ratio * CGFloat(keys.count))
+                        guard idx >= 0 && idx < keys.count else { return }
+                        let key = keys[idx]
+                        if activeScrubKey != key {
+                            activeScrubKey = key
+                            FolioHaptics.selection()
+                            scrollProxy.scrollTo("SECTION_\(key)", anchor: .top)
+                        }
+                    }
+                    .onEnded { _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            activeScrubKey = nil
+                        }
+                    }
+            )
+        }
+        .frame(width: 28)
+        .padding(.vertical, 76)
+        .padding(.trailing, 3)
+    }
+
+    // MARK: - Shelves Lists
 
     private var shelvesList: some View {
         Group {
@@ -215,15 +576,16 @@ struct CategoryBrowseView: View {
             } else {
                 LazyVStack(spacing: 10) {
                     ForEach(shelves) { shelf in
-                        Button {
-                            FolioHaptics.light()
-                            selectedCollection = BookCollectionQuery(
-                                title: shelf.name,
-                                subtitle: "\(shelf.count) 本书",
-                                defaultSort: .newest,
-                                shelfId: shelf.id
+                        NavigationLink(
+                            value: AppRoute.collection(
+                                BookCollectionQuery(
+                                    title: shelf.name,
+                                    subtitle: "\(shelf.count) 本书",
+                                    defaultSort: .newest,
+                                    shelfId: shelf.id
+                                )
                             )
-                        } label: {
+                        ) {
                             HStack(spacing: 12) {
                                 Image(systemName: "tray.full.fill")
                                     .foregroundStyle(FolioTheme.accent)
@@ -261,15 +623,16 @@ struct CategoryBrowseView: View {
             } else {
                 LazyVStack(spacing: 10) {
                     ForEach(magicShelves) { shelf in
-                        Button {
-                            FolioHaptics.light()
-                            selectedCollection = BookCollectionQuery(
-                                title: shelf.name,
-                                subtitle: "智能书架",
-                                defaultSort: .newest,
-                                magicShelfId: shelf.id
+                        NavigationLink(
+                            value: AppRoute.collection(
+                                BookCollectionQuery(
+                                    title: shelf.name,
+                                    subtitle: "智能书架",
+                                    defaultSort: .newest,
+                                    magicShelfId: shelf.id
+                                )
                             )
-                        } label: {
+                        ) {
                             HStack(spacing: 12) {
                                 Text(shelf.icon)
                                     .font(.title2)
@@ -297,6 +660,27 @@ struct CategoryBrowseView: View {
         }
     }
 
+    // MARK: - Helpers
+
+    private func pickRandomItem() {
+        FolioHaptics.medium()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+            switch kind {
+            case .shelves:
+                randomPickedShelf = shelves.randomElement()
+            case .magicShelves:
+                randomPickedMagicShelf = magicShelves.randomElement()
+            default:
+                let pool = filteredEntities
+                if pool.count > 1, let prev = randomPickedEntity {
+                    randomPickedEntity = pool.filter { $0.id != prev.id }.randomElement() ?? pool.randomElement()
+                } else {
+                    randomPickedEntity = pool.randomElement()
+                }
+            }
+        }
+    }
+
     private func queryFor(_ entity: BrowseEntity) -> BookCollectionQuery {
         switch kind {
         case .authors:
@@ -318,56 +702,22 @@ struct CategoryBrowseView: View {
         }
     }
 
-    private func reload(query: String? = nil) async {
+    private func reload(forceRefresh: Bool) async {
         isLoading = true
         errorMessage = nil
-        nextOffset = nil
         defer { isLoading = false }
 
         do {
             switch kind {
             case .shelves:
-                shelves = try await appState.api.fetchShelves()
+                shelves = try await appState.api.fetchShelves(forceRefresh: forceRefresh)
             case .magicShelves:
-                magicShelves = try await appState.api.fetchMagicShelves()
+                magicShelves = try await appState.api.fetchMagicShelves(forceRefresh: forceRefresh)
             default:
-                let resp = try await appState.api.fetchBrowseEntities(
-                    kind: kind,
-                    query: query ?? searchText,
-                    offset: 0,
-                    limit: 80
-                )
-                entities = resp.items
-                nextOffset = resp.nextOffset
-                totalCount = resp.total
+                entities = try await appState.api.fetchAllBrowseEntities(kind: kind, forceRefresh: forceRefresh)
             }
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-
-    private func loadMoreIfNeeded(_ entity: BrowseEntity) {
-        guard kind.supportsServerPaging,
-              let offset = nextOffset,
-              !isLoading, !isLoadingMore,
-              let idx = entities.firstIndex(where: { $0.id == entity.id }),
-              idx >= entities.count - 12 else { return }
-
-        Task {
-            isLoadingMore = true
-            defer { isLoadingMore = false }
-            if let resp = try? await appState.api.fetchBrowseEntities(
-                kind: kind,
-                query: searchText,
-                offset: offset,
-                limit: 80
-            ) {
-                let existing = Set(entities.map(\.id))
-                entities.append(contentsOf: resp.items.filter { !existing.contains($0.id) })
-                nextOffset = resp.nextOffset
-            } else {
-                nextOffset = nil
-            }
         }
     }
 }

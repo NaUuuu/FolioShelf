@@ -10,6 +10,7 @@ final class AppState: ObservableObject {
     @Published var authErrorMessage: String?
     @Published var showSettingsSheet: Bool = false
     @Published var libraryRefreshToken: UUID = UUID()
+    @Published var readStatusOverrides: [Int: ReadStatusOption] = [:]
 
     let routeManager: NetworkRouteManager
     let api: CalibreAPIClient
@@ -59,7 +60,7 @@ final class AppState: ObservableObject {
         let route = await routeManager.resolveRoute(force: true)
         guard route.isConnected else {
             isAuthenticated = false
-            authErrorMessage = "暂时无法连接到服务器，请检查网络或服务器地址"
+            authErrorMessage = routeManager.lastDiagnosticMessage ?? "暂时无法连接到服务器，请检查网络或服务器地址"
             return
         }
 
@@ -87,6 +88,7 @@ final class AppState: ObservableObject {
         config = newConfig
         routeManager.updateConfig(newConfig)
         api.invalidateAuthState()
+        api.clearResponseCache()
 
         guard newConfig.hasAnyServerURL else {
             isAuthenticated = false
@@ -96,7 +98,7 @@ final class AppState: ObservableObject {
         let route = await routeManager.resolveRoute(force: true)
         guard route.isConnected else {
             isAuthenticated = false
-            return "无法连接到已配置的服务器，请确认地址与端口是否正确"
+            return routeManager.lastDiagnosticMessage ?? "无法连接到已配置的服务器，请确认地址与端口是否正确"
         }
 
         do {
@@ -112,8 +114,21 @@ final class AppState: ObservableObject {
         }
     }
 
+    func effectiveReadStatus(for book: BookSummary) -> ReadStatusOption {
+        if let override = readStatusOverrides[book.id] {
+            return override
+        }
+        return ReadStatusOption.resolve(readStatus: book.readStatus, read: book.read, inProgress: book.inProgress)
+    }
+
+    func updateReadStatus(bookId: Int, status: ReadStatusOption) async throws {
+        try await api.setBookReadStatus(bookId: bookId, status: status)
+        readStatusOverrides[bookId] = status
+    }
+
     func switchNetworkRouteAndRefresh() async {
         api.invalidateAuthState()
+        api.clearResponseCache()
         _ = await routeManager.resolveRoute(force: true)
         if routeManager.activeRoute.isConnected {
             let password = ServerConfig.loadPassword()
@@ -127,6 +142,8 @@ final class AppState: ObservableObject {
 
     func signOut() async {
         await api.logout()
+        api.clearResponseCache()
+        readStatusOverrides.removeAll()
         ServerConfig.savePassword("")
         currentUser = nil
         isAuthenticated = false

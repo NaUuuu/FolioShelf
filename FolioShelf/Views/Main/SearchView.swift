@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct SearchView: View {
+    var rootRefreshTrigger: Int = 0
+
     @EnvironmentObject private var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
 
@@ -22,16 +24,12 @@ struct SearchView: View {
     @State private var showAdvancedSheet: Bool = false
     @State private var activeAdvancedPayload: AdvancedSearchPayload?
 
-    // Navigation
-    @State private var selectedBookId: Int?
-    @State private var selectedCategory: BrowseCategoryKind?
-
     private static let recentKey = "folioshelf.recent_searches.v1"
 
     private let gridColumns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top)
     ]
 
     private let categoryColumns = [
@@ -44,84 +42,89 @@ struct SearchView: View {
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                headerBar
-                searchInputBar
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    Color.clear.frame(height: 1).id("SEARCH_TOP")
+                    headerBar
+                    searchInputBar
 
-                if let adv = activeAdvancedPayload, !adv.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "line.3.horizontal.decrease.circle.fill")
-                            .foregroundStyle(FolioTheme.accent)
-                        Text("已启用高级筛选")
+                    if let adv = activeAdvancedPayload, !adv.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                                .foregroundStyle(FolioTheme.accent)
+                            Text("已启用高级筛选")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Button("清除") {
+                                activeAdvancedPayload = nil
+                                results = []
+                                totalCount = 0
+                            }
                             .font(.caption.weight(.semibold))
-                        Spacer()
-                        Button("清除") {
-                            activeAdvancedPayload = nil
-                            results = []
-                            totalCount = 0
+                            .foregroundStyle(FolioTheme.accent)
                         }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(FolioTheme.accent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .liquidGlassCard(cornerRadius: 16, padding: 0)
+                        .padding(.horizontal, 20)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .liquidGlassCard(cornerRadius: 16, padding: 0)
-                    .padding(.horizontal, 20)
-                }
 
-                if !hasActiveSearch {
-                    emptyQueryBrowseView
-                } else {
-                    searchResultsView
+                    if !hasActiveSearch {
+                        emptyQueryBrowseView
+                    } else {
+                        searchResultsView
+                    }
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 108)
+            }
+            .scrollIndicators(.hidden)
+            .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showAdvancedSheet) {
+                AdvancedSearchSheet(initialPayload: activeAdvancedPayload ?? AdvancedSearchPayload()) { payload in
+                    activeAdvancedPayload = payload.isEmpty ? nil : payload
+                    if !payload.isEmpty {
+                        query = ""
+                        Task { await executeSearch(page: 1, forceRefresh: true) }
+                    }
+                }
+                .environmentObject(appState)
+            }
+            .onAppear {
+                loadRecentQueries()
+            }
+            .onChange(of: rootRefreshTrigger) { _, _ in
+                withAnimation(.easeOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("SEARCH_TOP", anchor: .top)
+                }
+                if hasActiveSearch {
+                    Task { await executeSearch(page: 1, forceRefresh: true) }
                 }
             }
-            .padding(.top, 8)
-            .padding(.bottom, 108)
-        }
-        .scrollIndicators(.hidden)
-        .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
-        .toolbar(.hidden, for: .navigationBar)
-        .navigationDestination(item: $selectedBookId) { bookId in
-            BookDetailView(bookId: bookId)
-        }
-        .navigationDestination(item: $selectedCategory) { kind in
-            CategoryBrowseView(kind: kind)
-        }
-        .sheet(isPresented: $showAdvancedSheet) {
-            AdvancedSearchSheet(initialPayload: activeAdvancedPayload ?? AdvancedSearchPayload()) { payload in
-                activeAdvancedPayload = payload.isEmpty ? nil : payload
-                if !payload.isEmpty {
-                    query = ""
-                    Task { await executeSearch(page: 1) }
+            .onChange(of: query) { _, newValue in
+                debounceTask?.cancel()
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    if activeAdvancedPayload == nil {
+                        results = []
+                        totalCount = 0
+                        errorMessage = nil
+                    }
+                    return
+                }
+                activeAdvancedPayload = nil
+                debounceTask = Task {
+                    try? await Task.sleep(nanoseconds: 380_000_000)
+                    guard !Task.isCancelled else { return }
+                    await executeSearch(page: 1, forceRefresh: false)
                 }
             }
-            .environmentObject(appState)
-        }
-        .onAppear {
-            loadRecentQueries()
-        }
-        .onChange(of: query) { _, newValue in
-            debounceTask?.cancel()
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                if activeAdvancedPayload == nil {
-                    results = []
-                    totalCount = 0
-                    errorMessage = nil
+            .onChange(of: selectedSort) { _, _ in
+                if hasActiveSearch {
+                    Task { await executeSearch(page: 1, forceRefresh: false) }
                 }
-                return
-            }
-            activeAdvancedPayload = nil
-            debounceTask = Task {
-                try? await Task.sleep(nanoseconds: 380_000_000)
-                guard !Task.isCancelled else { return }
-                await executeSearch(page: 1)
-            }
-        }
-        .onChange(of: selectedSort) { _, _ in
-            if hasActiveSearch {
-                Task { await executeSearch(page: 1) }
             }
         }
     }
@@ -140,6 +143,8 @@ struct SearchView: View {
                         .font(.caption.weight(.semibold))
                     Text("高级筛选")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .foregroundStyle(activeAdvancedPayload != nil ? .white : FolioTheme.accent)
                 .padding(.horizontal, 12)
@@ -149,7 +154,7 @@ struct SearchView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
     private var searchInputBar: some View {
@@ -164,7 +169,7 @@ struct SearchView: View {
                     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         saveRecentQuery(trimmed)
-                        Task { await executeSearch(page: 1) }
+                        Task { await executeSearch(page: 1, forceRefresh: false) }
                     }
                 }
             if !query.isEmpty {
@@ -232,16 +237,13 @@ struct SearchView: View {
 
                 LazyVGrid(columns: categoryColumns, spacing: 12) {
                     ForEach(BrowseCategoryKind.allCases) { kind in
-                        Button {
-                            FolioHaptics.light()
-                            selectedCategory = kind
-                        } label: {
+                        NavigationLink(value: AppRoute.category(kind)) {
                             HStack(spacing: 10) {
                                 Image(systemName: kind.systemImage)
                                     .font(.title3)
                                     .foregroundStyle(FolioTheme.accent)
                                     .frame(width: 34, height: 34)
-                                    .background(Circle().fill(FolioTheme.accent.opacity(0.14)))
+                                    .background(Circle().fill(FolioTheme.accent.opacity(0.13)))
                                 Text(kind.title)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
@@ -329,9 +331,7 @@ struct SearchView: View {
                 if isGridView {
                     LazyVGrid(columns: gridColumns, spacing: 18) {
                         ForEach(results) { book in
-                            Button {
-                                selectedBookId = book.id
-                            } label: {
+                            NavigationLink(value: AppRoute.bookDetail(book.id)) {
                                 CompactBookCard(book: book)
                             }
                             .buttonStyle(.plain)
@@ -342,9 +342,7 @@ struct SearchView: View {
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(results) { book in
-                            Button {
-                                selectedBookId = book.id
-                            } label: {
+                            NavigationLink(value: AppRoute.bookDetail(book.id)) {
                                 BookListRow(book: book)
                             }
                             .buttonStyle(.plain)
@@ -362,7 +360,7 @@ struct SearchView: View {
         }
     }
 
-    private func executeSearch(page: Int) async {
+    private func executeSearch(page: Int, forceRefresh: Bool) async {
         if page == 1 {
             isSearching = true
             errorMessage = nil
@@ -389,7 +387,8 @@ struct SearchView: View {
                     page: page,
                     perPage: 30,
                     sort: selectedSort,
-                    search: trimmed
+                    search: trimmed,
+                    forceRefresh: forceRefresh
                 )
             }
 
@@ -414,7 +413,7 @@ struct SearchView: View {
         guard hasMore, !isSearching, !isLoadingMore,
               let idx = results.firstIndex(where: { $0.id == book.id }),
               idx >= results.count - 6 else { return }
-        Task { await executeSearch(page: currentPage + 1) }
+        Task { await executeSearch(page: currentPage + 1, forceRefresh: false) }
     }
 
     private func loadRecentQueries() {

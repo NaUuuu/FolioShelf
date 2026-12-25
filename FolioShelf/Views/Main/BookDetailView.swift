@@ -13,6 +13,8 @@ struct BookDetailView: View {
     @State private var isLoading: Bool = true
     @State private var errorMessage: String?
 
+    @State private var currentReadStatus: ReadStatusOption = .unread
+    @State private var isUpdatingReadStatus: Bool = false
     @State private var isDescriptionExpanded: Bool = false
 
     // Recommendations
@@ -28,48 +30,78 @@ struct BookDetailView: View {
     @State private var shareItemURL: URL?
     @State private var showShareSheet: Bool = false
 
-    // Navigation
-    @State private var nextBookId: Int?
-    @State private var selectedCollection: BookCollectionQuery?
-
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack(alignment: .top) {
             FolioTheme.canvasBackground(for: colorScheme)
                 .ignoresSafeArea()
 
+            // Full-bleed ambient blurred cover backdrop covering ALL the way behind the notch & status bar
+            if let coverImage {
+                GeometryReader { geo in
+                    Image(uiImage: coverImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: 470)
+                        .blur(radius: 48)
+                        .saturation(1.18)
+                        .opacity(colorScheme == .dark ? 0.42 : 0.32)
+                        .clipped()
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black.opacity(0.92), location: 0.55),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+            }
+
             if isLoading && detail == nil {
                 VStack(spacing: 14) {
+                    Spacer()
                     ProgressView()
                         .controlSize(.large)
                     Text("正在加载书籍详情…")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    Spacer()
                 }
             } else if let errorMessage, detail == nil {
                 VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.largeTitle)
-                        .foregroundStyle(.orange)
-                    Text(errorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button("重试") {
-                        Task { await loadDetail() }
+                    Spacer()
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text(errorMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("重试") {
+                            Task { await loadDetail(forceRefresh: true) }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(isSelected: true)
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .liquidGlassCapsule(isSelected: true)
+                    .liquidGlassCard(cornerRadius: 24, padding: 24)
+                    .padding(.horizontal, 24)
+                    Spacer()
                 }
-                .liquidGlassCard(cornerRadius: 24, padding: 24)
-                .padding(.horizontal, 24)
             } else if let book = detail {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        heroHeader(for: book)
+                    VStack(alignment: .leading, spacing: 22) {
+                        heroContent(for: book)
                         actionButtonsSection(for: book)
+                        readingStatusSection(for: book)
 
                         if !book.plainDescription.isEmpty {
                             synopsisSection(text: book.plainDescription)
@@ -83,30 +115,28 @@ struct BookDetailView: View {
 
                         recommendationsSections(for: book)
                     }
+                    .padding(.top, 10)
                     .padding(.bottom, 120)
                 }
                 .scrollIndicators(.hidden)
-                .ignoresSafeArea(edges: .top)
             }
 
             if let toastMessage {
-                Text(toastMessage)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Capsule().fill(Color.black.opacity(0.82)))
-                    .padding(.bottom, 96)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                VStack {
+                    Spacer()
+                    Text(toastMessage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(Color.black.opacity(0.82)))
+                        .padding(.bottom, 96)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(item: $nextBookId) { id in
-            BookDetailView(bookId: id)
-        }
-        .navigationDestination(item: $selectedCollection) { query in
-            BookCollectionView(query: query)
-        }
+        .toolbarBackground(.hidden, for: .navigationBar)
         .sheet(isPresented: $showShareSheet) {
             if let url = shareItemURL {
                 ShareSheet(activityItems: [url])
@@ -114,139 +144,112 @@ struct BookDetailView: View {
             }
         }
         .task(id: bookId) {
-            await loadDetail()
+            await loadDetail(forceRefresh: false)
         }
     }
 
-    // MARK: - Ambient Blurred Hero Header
+    // MARK: - Hero Cover & Title
 
-    private func heroHeader(for book: BookDetail) -> some View {
-        ZStack(alignment: .bottom) {
-            // Soft blurred cover backdrop
-            GeometryReader { geo in
-                if let coverImage {
-                    Image(uiImage: coverImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .blur(radius: 44)
-                        .opacity(colorScheme == .dark ? 0.36 : 0.28)
-                        .clipped()
-                }
-                LinearGradient(
-                    colors: [
-                        Color.clear,
-                        colorScheme == .dark
-                            ? Color(red: 0.06, green: 0.065, blue: 0.08)
-                            : Color(red: 0.98, green: 0.974, blue: 0.962)
-                    ],
-                    startPoint: .center,
-                    endPoint: .bottom
-                )
-            }
-            .frame(height: 410)
+    private func heroContent(for book: BookDetail) -> some View {
+        VStack(spacing: 16) {
+            BookCoverView(
+                coverPath: book.coverUrl,
+                title: book.title,
+                author: book.authorsDisplay,
+                cornerRadius: 14,
+                alignment: .center,
+                localFallbackImage: coverImage
+            )
+            .frame(width: 172, height: 258)
 
-            VStack(spacing: 16) {
-                BookCoverView(
-                    coverPath: book.coverUrl,
-                    title: book.title,
-                    author: book.authorsDisplay,
-                    cornerRadius: 16,
-                    localFallbackImage: coverImage
-                )
-                .frame(width: 162)
-                .shadow(color: Color.black.opacity(0.28), radius: 22, x: 0, y: 12)
-
-                VStack(spacing: 8) {
-                    if let series = book.series {
-                        Button {
-                            FolioHaptics.light()
-                            selectedCollection = BookCollectionQuery(
+            VStack(spacing: 8) {
+                if let series = book.series {
+                    NavigationLink(
+                        value: AppRoute.collection(
+                            BookCollectionQuery(
                                 title: series.name,
                                 subtitle: "系列全部作品",
                                 defaultSort: .seriesAZ,
                                 seriesId: series.id
                             )
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "books.vertical.fill")
-                                    .font(.caption2)
-                                Text(series.name)
-                                    .lineLimit(1)
-                                if let idx = book.seriesIndexFormatted {
-                                    Text("· \(idx)")
-                                        .fontWeight(.bold)
-                                }
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 9, weight: .bold))
+                        )
+                    ) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "books.vertical.fill")
+                                .font(.caption2)
+                            Text(series.name)
+                                .lineLimit(1)
+                            if let idx = book.seriesIndexFormatted {
+                                Text("· \(idx)")
+                                    .fontWeight(.bold)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(FolioTheme.accent)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .liquidGlassCapsule()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
                         }
-                        .buttonStyle(.plain)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(FolioTheme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .liquidGlassCapsule()
                     }
+                    .buttonStyle(.plain)
+                }
 
-                    Text(book.title)
-                        .font(.system(.title2, design: .serif, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
+                Text(book.title)
+                    .font(.system(.title2, design: .serif, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
 
-                    // Clickable authors
-                    FlowLayout(spacing: 8) {
-                        ForEach(book.authors) { author in
-                            Button {
-                                FolioHaptics.light()
-                                selectedCollection = BookCollectionQuery(
+                // Clickable authors
+                FlowLayout(spacing: 8) {
+                    ForEach(book.authors) { author in
+                        NavigationLink(
+                            value: AppRoute.collection(
+                                BookCollectionQuery(
                                     title: author.name,
                                     subtitle: "作者全部作品",
                                     defaultSort: .newest,
                                     authorId: author.id
                                 )
-                            } label: {
-                                Text(author.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
+                            )
+                        ) {
+                            Text(author.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 24)
-
-                    // Quick star rating + formats strip
-                    HStack(spacing: 12) {
-                        if let stars = book.effectiveStars {
-                            HStack(spacing: 3) {
-                                Image(systemName: "star.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                Text(String(format: "%.1f", stars))
-                                    .font(.caption.weight(.bold))
-                            }
-                        }
-
-                        if !book.formats.isEmpty {
-                            HStack(spacing: 6) {
-                                ForEach(book.formats) { fmt in
-                                    Text(fmt.format.uppercased() + (fmt.formattedSize.isEmpty ? "" : " · \(fmt.formattedSize)"))
-                                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                                }
-                            }
-                        }
-                    }
-                    .padding(.top, 2)
                 }
+                .padding(.horizontal, 24)
+
+                // Rating + Non-wrapping Format Pills
+                FlowLayout(spacing: 6) {
+                    if let stars = book.effectiveStars {
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                            Text(String(format: "%.1f", stars))
+                                .font(.caption.weight(.bold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                    }
+
+                    ForEach(book.formats) { fmt in
+                        FormatBadgePill(
+                            text: fmt.format.uppercased() + (fmt.formattedSize.isEmpty ? "" : " · \(fmt.formattedSize)")
+                        )
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 2)
             }
-            .padding(.top, 96)
-            .padding(.bottom, 8)
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Download & Share Liquid Glass Actions
@@ -261,7 +264,6 @@ struct BookDetailView: View {
                     .liquidGlassCard(cornerRadius: 18, padding: 14)
             } else {
                 HStack(spacing: 12) {
-                    // Download Button
                     if book.formats.count == 1, let single = book.formats.first {
                         Button {
                             FolioHaptics.medium()
@@ -291,7 +293,6 @@ struct BookDetailView: View {
                         .disabled(activeDownloadFormat != nil)
                     }
 
-                    // Share Button (downloads if needed, records in Download History, then opens Share Sheet)
                     if book.formats.count == 1, let single = book.formats.first {
                         Button {
                             FolioHaptics.medium()
@@ -322,7 +323,6 @@ struct BookDetailView: View {
                     }
                 }
 
-                // Live Download Progress Bar
                 if let activeFormat = activeDownloadFormat {
                     VStack(spacing: 6) {
                         HStack {
@@ -343,7 +343,6 @@ struct BookDetailView: View {
                     .transition(.opacity)
                 }
 
-                // Saved status indicator if any format is in Download History
                 let savedFormats = book.formats.compactMap { fmt in
                     downloadStore.existingRecord(bookId: book.id, format: fmt.format)
                 }
@@ -361,6 +360,75 @@ struct BookDetailView: View {
                 }
             }
         }
+        .padding(.horizontal, 20)
+    }
+
+    // MARK: - Reading Status Selector (Unread / In Progress / Finished + More)
+
+    private func readingStatusSection(for book: BookDetail) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("阅读状态")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if isUpdatingReadStatus {
+                    ProgressView().controlSize(.mini)
+                } else if currentReadStatus == .onHold || currentReadStatus == .didNotFinish {
+                    ReadStatusBadge(status: currentReadStatus)
+                }
+            }
+
+            HStack(spacing: 8) {
+                ForEach(ReadStatusOption.primaryOptions) { option in
+                    let isSelected = currentReadStatus == option
+                    let tint = option == .unread ? FolioTheme.accent : FolioTheme.statusColor(for: option)
+                    Button {
+                        FolioHaptics.selection()
+                        Task { await changeReadStatus(to: option) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: option.systemImage)
+                                .font(.caption.weight(.semibold))
+                            Text(option.title)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(isSelected: isSelected, tint: tint)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isUpdatingReadStatus)
+                }
+
+                Menu {
+                    Button {
+                        Task { await changeReadStatus(to: .onHold) }
+                    } label: {
+                        Label("搁置", systemImage: ReadStatusOption.onHold.systemImage)
+                    }
+                    Button {
+                        Task { await changeReadStatus(to: .didNotFinish) }
+                    } label: {
+                        Label("弃读", systemImage: ReadStatusOption.didNotFinish.systemImage)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 36)
+                        .liquidGlassCapsule(
+                            isSelected: currentReadStatus == .onHold || currentReadStatus == .didNotFinish,
+                            tint: .orange
+                        )
+                }
+                .disabled(isUpdatingReadStatus)
+            }
+        }
+        .liquidGlassCard(cornerRadius: 20, padding: 14)
         .padding(.horizontal, 20)
     }
 
@@ -430,15 +498,16 @@ struct BookDetailView: View {
 
             FlowLayout(spacing: 8) {
                 ForEach(tags) { tag in
-                    Button {
-                        FolioHaptics.light()
-                        selectedCollection = BookCollectionQuery(
-                            title: tag.name,
-                            subtitle: "标签",
-                            defaultSort: .newest,
-                            tagId: tag.id
+                    NavigationLink(
+                        value: AppRoute.collection(
+                            BookCollectionQuery(
+                                title: tag.name,
+                                subtitle: "标签",
+                                defaultSort: .newest,
+                                tagId: tag.id
+                            )
                         )
-                    } label: {
+                    ) {
                         Text("# \(tag.name)")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
@@ -460,14 +529,18 @@ struct BookDetailView: View {
 
             VStack(spacing: 10) {
                 if let publisher = book.publishers.first {
-                    metadataRow(label: "出版社", value: publisher.name, isTappable: true) {
-                        selectedCollection = BookCollectionQuery(
-                            title: publisher.name,
-                            subtitle: "出版社",
-                            defaultSort: .newest,
-                            publisherId: publisher.id
+                    metadataNavRow(
+                        label: "出版社",
+                        value: publisher.name,
+                        route: .collection(
+                            BookCollectionQuery(
+                                title: publisher.name,
+                                subtitle: "出版社",
+                                defaultSort: .newest,
+                                publisherId: publisher.id
+                            )
                         )
-                    }
+                    )
                 }
 
                 if let pubdate = book.pubdate, !pubdate.isEmpty {
@@ -475,14 +548,18 @@ struct BookDetailView: View {
                 }
 
                 if let lang = book.languages.first {
-                    metadataRow(label: "语言", value: lang.name, isTappable: true) {
-                        selectedCollection = BookCollectionQuery(
-                            title: lang.name,
-                            subtitle: "语言",
-                            defaultSort: .newest,
-                            languageCode: lang.id
+                    metadataNavRow(
+                        label: "语言",
+                        value: lang.name,
+                        route: .collection(
+                            BookCollectionQuery(
+                                title: lang.name,
+                                subtitle: "语言",
+                                defaultSort: .newest,
+                                languageCode: lang.id
+                            )
                         )
-                    }
+                    )
                 }
 
                 if let added = book.dateAdded, added.count >= 10 {
@@ -501,36 +578,43 @@ struct BookDetailView: View {
         .padding(.horizontal, 20)
     }
 
-    private func metadataRow(label: String, value: String, isTappable: Bool = false, action: (() -> Void)? = nil) -> some View {
+    private func metadataRow(label: String, value: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(width: 72, alignment: .leading)
-            if isTappable, let action {
-                Button(action: action) {
-                    HStack(spacing: 4) {
-                        Text(value)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(FolioTheme.accent)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(FolioTheme.accent.opacity(0.75))
-                    }
-                }
-                .buttonStyle(.plain)
-            } else {
-                Text(value)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            }
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
             Spacer()
         }
     }
 
-    // MARK: - Bottom Recommendation Shelves (Same Series / Same Author / Algorithmic)
+    private func metadataNavRow(label: String, value: String, route: AppRoute) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 72, alignment: .leading)
+            NavigationLink(value: route) {
+                HStack(spacing: 4) {
+                    Text(value)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(FolioTheme.accent)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(FolioTheme.accent.opacity(0.75))
+                }
+            }
+            .buttonStyle(.plain)
+            Spacer()
+        }
+    }
+
+    // MARK: - Bottom Recommendation Shelves
 
     @ViewBuilder
     private func recommendationsSections(for book: BookDetail) -> some View {
@@ -545,22 +629,37 @@ struct BookDetailView: View {
             .padding(.vertical, 16)
         }
 
-        // 1. Same Series
         if !sameSeriesBooks.isEmpty, let series = book.series {
             VStack(alignment: .leading, spacing: 12) {
-                ShelfSectionHeader(
-                    title: "同系列作品",
-                    subtitle: series.name,
-                    trailingLabel: "全部",
-                    onTrailingTap: {
-                        selectedCollection = BookCollectionQuery(
-                            title: series.name,
-                            subtitle: "系列",
-                            defaultSort: .seriesAZ,
-                            seriesId: series.id
-                        )
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("同系列作品")
+                            .font(.system(.title3, design: .serif, weight: .bold))
+                        Text(series.name)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                )
+                    Spacer()
+                    NavigationLink(
+                        value: AppRoute.collection(
+                            BookCollectionQuery(
+                                title: series.name,
+                                subtitle: "系列",
+                                defaultSort: .seriesAZ,
+                                seriesId: series.id
+                            )
+                        )
+                    ) {
+                        Text("全部")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(FolioTheme.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
@@ -569,9 +668,7 @@ struct BookDetailView: View {
                                 guard let cur = book.seriesIndex, let next = item.seriesIndex else { return false }
                                 return next > cur && next <= cur + 1.01
                             }()
-                            Button {
-                                nextBookId = item.id
-                            } label: {
+                            NavigationLink(value: AppRoute.bookDetail(item.id)) {
                                 CompactBookCard(
                                     book: item,
                                     badgeText: isNext ? "下一卷 \(item.seriesIndexFormatted ?? "")" : item.seriesIndexFormatted,
@@ -588,29 +685,42 @@ struct BookDetailView: View {
             }
         }
 
-        // 2. Same Author
         if !sameAuthorBooks.isEmpty, let author = book.authors.first {
             VStack(alignment: .leading, spacing: 12) {
-                ShelfSectionHeader(
-                    title: "同作者更多作品",
-                    subtitle: author.name,
-                    trailingLabel: "全部",
-                    onTrailingTap: {
-                        selectedCollection = BookCollectionQuery(
-                            title: author.name,
-                            subtitle: "作者",
-                            defaultSort: .newest,
-                            authorId: author.id
-                        )
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("同作者更多作品")
+                            .font(.system(.title3, design: .serif, weight: .bold))
+                        Text(author.name)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                )
+                    Spacer()
+                    NavigationLink(
+                        value: AppRoute.collection(
+                            BookCollectionQuery(
+                                title: author.name,
+                                subtitle: "作者",
+                                defaultSort: .newest,
+                                authorId: author.id
+                            )
+                        )
+                    ) {
+                        Text("全部")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(FolioTheme.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(sameAuthorBooks) { item in
-                            Button {
-                                nextBookId = item.id
-                            } label: {
+                            NavigationLink(value: AppRoute.bookDetail(item.id)) {
                                 CompactBookCard(
                                     book: item,
                                     badgeText: item.series.map { s in
@@ -628,7 +738,6 @@ struct BookDetailView: View {
             }
         }
 
-        // 3. Algorithmic Recommendations
         if !algoRecommendations.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 ShelfSectionHeader(
@@ -639,9 +748,7 @@ struct BookDetailView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(algoRecommendations) { rec in
-                            Button {
-                                nextBookId = rec.book.id
-                            } label: {
+                            NavigationLink(value: AppRoute.bookDetail(rec.book.id)) {
                                 CompactBookCard(
                                     book: rec.book,
                                     badgeText: rec.reason,
@@ -661,16 +768,24 @@ struct BookDetailView: View {
 
     // MARK: - Data & Actions
 
-    private func loadDetail() async {
+    private func loadDetail(forceRefresh: Bool) async {
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
 
         do {
-            let fetched = try await appState.api.fetchBookDetail(id: bookId)
+            let fetched = try await appState.api.fetchBookDetail(id: bookId, forceRefresh: forceRefresh)
             detail = fetched
+            if let override = appState.readStatusOverrides[bookId] {
+                currentReadStatus = override
+            } else {
+                currentReadStatus = ReadStatusOption.resolve(
+                    readStatus: fetched.readStatus,
+                    read: fetched.read,
+                    inProgress: fetched.inProgress
+                )
+            }
 
-            // Load cover and recommendations concurrently
             async let coverTask: (UIImage?, Data?) = {
                 guard let path = fetched.coverUrl else { return (nil, nil) }
                 return await appState.api.loadCoverImage(relativePath: path)
@@ -691,6 +806,37 @@ struct BookDetailView: View {
         } catch {
             errorMessage = error.localizedDescription
             isLoadingRecs = false
+        }
+    }
+
+    private func changeReadStatus(to newStatus: ReadStatusOption) async {
+        guard newStatus != currentReadStatus else { return }
+        let previous = currentReadStatus
+        currentReadStatus = newStatus
+        isUpdatingReadStatus = true
+        defer { isUpdatingReadStatus = false }
+
+        do {
+            try await appState.updateReadStatus(bookId: bookId, status: newStatus)
+            FolioHaptics.success()
+            showToast("已设为「\(newStatus.title)」")
+        } catch {
+            currentReadStatus = previous
+            FolioHaptics.error()
+            showToast("状态同步失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Automatically marks an unread book as "in_progress" upon download or share,
+    /// while preserving "finished" (and any non-unread) status unchanged.
+    private func autoMarkInProgressIfUnread() async {
+        guard currentReadStatus == .unread else { return }
+        currentReadStatus = .inProgress
+        do {
+            try await appState.updateReadStatus(bookId: bookId, status: .inProgress)
+        } catch {
+            // Keep optimistic state minimal; silently revert only if server explicitly refused
+            currentReadStatus = .unread
         }
     }
 
@@ -720,13 +866,16 @@ struct BookDetailView: View {
                 action: shareAfter ? .shared : .downloaded
             )
 
+            let wasUnread = (currentReadStatus == .unread)
+            await autoMarkInProgressIfUnread()
+
             FolioHaptics.success()
             if shareAfter {
                 shareItemURL = downloadStore.localFileURL(for: record)
                 showShareSheet = true
-                showToast("已保存至下载历史并准备分享")
+                showToast(wasUnread ? "已保存至下载历史，自动标记为「在读」" : "已保存至下载历史并准备分享")
             } else {
-                showToast("下载完成，已加入下载历史")
+                showToast(wasUnread ? "下载完成，已自动标记为「在读」" : "下载完成，已加入下载历史")
             }
         } catch {
             FolioHaptics.error()
@@ -735,9 +884,13 @@ struct BookDetailView: View {
     }
 
     private func performShare(book: BookDetail, format: BookFormat) async {
-        // Reuse locally cached file immediately if already in Download History
         if let existing = downloadStore.existingRecord(bookId: book.id, format: format.format) {
             downloadStore.markShared(existing)
+            let wasUnread = (currentReadStatus == .unread)
+            await autoMarkInProgressIfUnread()
+            if wasUnread {
+                showToast("已自动标记为「在读」")
+            }
             shareItemURL = downloadStore.localFileURL(for: existing)
             showShareSheet = true
             return

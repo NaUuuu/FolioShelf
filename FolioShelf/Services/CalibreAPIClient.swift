@@ -102,6 +102,15 @@ final class CalibreAPIClient {
     private var authenticatedOrigin: String?
     private var credentialsProvider: () -> (username: String, password: String)
 
+    // Lightweight TTL JSON response cache so navigating between tabs and screens feels instantaneous
+    private struct CachedPayload {
+        let data: Data
+        let storedAt: Date
+    }
+    private let responseCacheLock = NSLock()
+    private var responseCache: [String: CachedPayload] = [:]
+    private let defaultCacheTTL: TimeInterval = 300 // 5 minutes
+
     init(routeManager: NetworkRouteManager,
          credentialsProvider: @escaping () -> (username: String, password: String)) {
         self.routeManager = routeManager
@@ -128,6 +137,49 @@ final class CalibreAPIClient {
         authLock.lock()
         authenticatedOrigin = nil
         authLock.unlock()
+    }
+
+    func clearResponseCache() {
+        responseCacheLock.lock()
+        responseCache.removeAll()
+        responseCacheLock.unlock()
+    }
+
+    func invalidateBookCaches(bookId: Int) {
+        responseCacheLock.lock()
+        let detailNeedle = "/api/v1/books/\(bookId)"
+        responseCache = responseCache.filter { key, _ in
+            !key.contains(detailNeedle) && !key.contains("/api/v1/books?") && !key.contains("/api/v1/magicshelf/")
+        }
+        responseCacheLock.unlock()
+    }
+
+    private func cacheKey(path: String, queryItems: [URLQueryItem]) -> String {
+        if queryItems.isEmpty { return path }
+        let sorted = queryItems.sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+        let qs = sorted.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&")
+        return "\(path)?\(qs)"
+    }
+
+    private func cachedData(for key: String, ttl: TimeInterval) -> Data? {
+        responseCacheLock.lock()
+        defer { responseCacheLock.unlock() }
+        guard let entry = responseCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.storedAt) > ttl {
+            responseCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.data
+    }
+
+    private func storeCachedData(_ data: Data, for key: String) {
+        responseCacheLock.lock()
+        if responseCache.count > 180 {
+            let cutoff = Date().addingTimeInterval(-defaultCacheTTL)
+            responseCache = responseCache.filter { $0.value.storedAt >= cutoff }
+        }
+        responseCache[key] = CachedPayload(data: data, storedAt: Date())
+        responseCacheLock.unlock()
     }
 
     private func getAuthenticatedOrigin() -> String? {
@@ -388,11 +440,23 @@ final class CalibreAPIClient {
         path: String,
         method: String = "GET",
         queryItems: [URLQueryItem] = [],
-        jsonBody: Data? = nil
+        jsonBody: Data? = nil,
+        cacheTTL: TimeInterval? = nil,
+        forceRefresh: Bool = false
     ) async throws -> T {
+        let key = cacheKey(path: path, queryItems: queryItems)
+        if method == "GET", let ttl = cacheTTL, !forceRefresh, let cached = cachedData(for: key, ttl: ttl) {
+            if let decoded = try? JSONDecoder().decode(T.self, from: cached) {
+                return decoded
+            }
+        }
+
         let (data, _, _) = try await performRawRequest(
             path: path, method: method, queryItems: queryItems, jsonBody: jsonBody
         )
+        if method == "GET", cacheTTL != nil {
+            storeCachedData(data, for: key)
+        }
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
@@ -422,7 +486,8 @@ final class CalibreAPIClient {
         publisherId: Int? = nil,
         languageCode: String? = nil,
         ratingId: Int? = nil,
-        format: String? = nil
+        format: String? = nil,
+        forceRefresh: Bool = false
     ) async throws -> BookListResponse {
         var items: [URLQueryItem] = [
             URLQueryItem(name: "page", value: String(page)),
@@ -443,11 +508,26 @@ final class CalibreAPIClient {
         if let ratingId { items.append(URLQueryItem(name: "rating", value: String(ratingId))) }
         if let format, !format.isEmpty { items.append(URLQueryItem(name: "format", value: format)) }
 
-        return try await requestJSON(path: "/api/v1/books", queryItems: items)
+        let ttl: TimeInterval? = (filter == "discover") ? (forceRefresh ? nil : 180) : defaultCacheTTL
+        return try await requestJSON(path: "/api/v1/books", queryItems: items, cacheTTL: ttl, forceRefresh: forceRefresh)
     }
 
-    func fetchBookDetail(id: Int) async throws -> BookDetail {
-        try await requestJSON(path: "/api/v1/books/\(id)")
+    func fetchBookDetail(id: Int, forceRefresh: Bool = false) async throws -> BookDetail {
+        try await requestJSON(path: "/api/v1/books/\(id)", cacheTTL: defaultCacheTTL, forceRefresh: forceRefresh)
+    }
+
+    /// Updates the per-user reading status on Calibre-Web-NextGen (`unread`, `in_progress`, `finished`, `on_hold`, `did_not_finish`).
+    func setBookReadStatus(bookId: Int, status: ReadStatusOption) async throws {
+        struct StatusBody: Encodable {
+            let status: String
+        }
+        let body = try JSONEncoder().encode(StatusBody(status: status.rawValue))
+        _ = try await performRawRequest(
+            path: "/api/v1/books/\(bookId)/read-status",
+            method: "POST",
+            jsonBody: body
+        )
+        invalidateBookCaches(bookId: bookId)
     }
 
     // MARK: - Browse Categories & Shelves
@@ -456,7 +536,8 @@ final class CalibreAPIClient {
         kind: BrowseCategoryKind,
         query: String? = nil,
         offset: Int = 0,
-        limit: Int = 80
+        limit: Int = 80,
+        forceRefresh: Bool = false
     ) async throws -> BrowseListResponse {
         var items: [URLQueryItem] = []
         if kind.supportsServerPaging {
@@ -466,38 +547,65 @@ final class CalibreAPIClient {
                 items.append(URLQueryItem(name: "q", value: query.trimmingCharacters(in: .whitespacesAndNewlines)))
             }
         }
-        return try await requestJSON(path: kind.apiPath, queryItems: items)
+        return try await requestJSON(path: kind.apiPath, queryItems: items, cacheTTL: defaultCacheTTL, forceRefresh: forceRefresh)
     }
 
-    func fetchShelves() async throws -> [ShelfItem] {
-        let resp: ShelfListResponse = try await requestJSON(path: "/api/v1/shelves")
+    /// Loads the complete list of entities for a browse category (for multilingual quick-index scrolling and random picking).
+    func fetchAllBrowseEntities(kind: BrowseCategoryKind, forceRefresh: Bool = false) async throws -> [BrowseEntity] {
+        if kind == .series {
+            // Series includes cover_url only when limit is specified (max 500 per page).
+            var all: [BrowseEntity] = []
+            var offset = 0
+            for _ in 0..<12 {
+                let page = try await fetchBrowseEntities(kind: .series, query: nil, offset: offset, limit: 500, forceRefresh: forceRefresh)
+                all.append(contentsOf: page.items)
+                if let next = page.nextOffset, next > offset, !page.items.isEmpty {
+                    offset = next
+                } else {
+                    break
+                }
+            }
+            return all
+        } else {
+            // Omitting limit returns the entire list in one fast request for authors, tags, publishers, languages, formats, ratings.
+            let resp: BrowseListResponse = try await requestJSON(path: kind.apiPath, cacheTTL: defaultCacheTTL, forceRefresh: forceRefresh)
+            return resp.items
+        }
+    }
+
+    func fetchShelves(forceRefresh: Bool = false) async throws -> [ShelfItem] {
+        let resp: ShelfListResponse = try await requestJSON(path: "/api/v1/shelves", cacheTTL: defaultCacheTTL, forceRefresh: forceRefresh)
         return resp.items
     }
 
-    func fetchShelfBooks(shelfId: Int, page: Int = 1, perPage: Int = 30, sort: String = "stored") async throws -> BookListResponse {
+    func fetchShelfBooks(shelfId: Int, page: Int = 1, perPage: Int = 30, sort: String = "stored", forceRefresh: Bool = false) async throws -> BookListResponse {
         try await requestJSON(
             path: "/api/v1/shelves/\(shelfId)",
             queryItems: [
                 URLQueryItem(name: "page", value: String(page)),
                 URLQueryItem(name: "per_page", value: String(perPage)),
                 URLQueryItem(name: "sort", value: sort)
-            ]
+            ],
+            cacheTTL: defaultCacheTTL,
+            forceRefresh: forceRefresh
         )
     }
 
-    func fetchMagicShelves() async throws -> [MagicShelfItem] {
-        let resp: MagicShelfListResponse = try await requestJSON(path: "/api/v1/magicshelves")
+    func fetchMagicShelves(forceRefresh: Bool = false) async throws -> [MagicShelfItem] {
+        let resp: MagicShelfListResponse = try await requestJSON(path: "/api/v1/magicshelves", cacheTTL: defaultCacheTTL, forceRefresh: forceRefresh)
         return resp.items
     }
 
-    func fetchMagicShelfBooks(shelfId: Int, page: Int = 1, perPage: Int = 30, sort: BookSortOption = .newest) async throws -> BookListResponse {
+    func fetchMagicShelfBooks(shelfId: Int, page: Int = 1, perPage: Int = 30, sort: BookSortOption = .newest, forceRefresh: Bool = false) async throws -> BookListResponse {
         try await requestJSON(
             path: "/api/v1/magicshelf/\(shelfId)",
             queryItems: [
                 URLQueryItem(name: "page", value: String(page)),
                 URLQueryItem(name: "per_page", value: String(perPage)),
                 URLQueryItem(name: "sort", value: sort.rawValue)
-            ]
+            ],
+            cacheTTL: defaultCacheTTL,
+            forceRefresh: forceRefresh
         )
     }
 

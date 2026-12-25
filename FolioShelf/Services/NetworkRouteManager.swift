@@ -8,11 +8,13 @@ final class NetworkRouteManager: ObservableObject {
     @Published private(set) var isOnCellular: Bool = false
     @Published private(set) var lastLatencyMs: Int?
     @Published private(set) var isProbing: Bool = false
+    @Published private(set) var lastDiagnosticMessage: String?
 
     private var monitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "com.nauuuu.folioshelf.nwmonitor")
     private var currentConfig: ServerConfig = .load()
     private var lastPathFingerprint: String = ""
+    private var activeProbeId: UUID?
     private var probeTask: Task<ActiveRoute, Never>?
 
     var onRouteChanged: ((ActiveRoute) -> Void)?
@@ -38,6 +40,7 @@ final class NetworkRouteManager: ObservableObject {
         if !config.hasAnyServerURL {
             activeRoute = .unconfigured
             lastLatencyMs = nil
+            lastDiagnosticMessage = nil
         }
     }
 
@@ -50,11 +53,14 @@ final class NetworkRouteManager: ObservableObject {
             let fingerprint = "\(satisfied)-\(wifi)-\(cellular)"
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let hadPreviousFingerprint = !self.lastPathFingerprint.isEmpty
                 self.isOnWiFi = wifi
                 self.isOnCellular = cellular
                 guard fingerprint != self.lastPathFingerprint else { return }
                 self.lastPathFingerprint = fingerprint
-                if self.currentConfig.hasAnyServerURL {
+                // Only auto-reprobe on actual network transitions (not the initial startup callback
+                // which would otherwise race with bootstrap's probe).
+                if hadPreviousFingerprint && self.currentConfig.hasAnyServerURL && !self.isProbing {
                     _ = await self.resolveRoute(force: true)
                 }
             }
@@ -75,13 +81,25 @@ final class NetworkRouteManager: ObservableObject {
             return activeRoute
         }
 
+        // If a probe is already running and not forced, await the existing probe instead of cancelling it.
+        if !force, let existing = probeTask {
+            return await existing.value
+        }
+
         probeTask?.cancel()
+        let probeId = UUID()
+        activeProbeId = probeId
+
         let task = Task<ActiveRoute, Never> { [weak self] in
             guard let self else { return .offline }
-            return await self.performProbe()
+            return await self.performProbe(probeId: probeId)
         }
         probeTask = task
-        return await task.value
+        let result = await task.value
+        if activeProbeId == probeId {
+            probeTask = nil
+        }
+        return result
     }
 
     /// Called by the API client when an active LAN call fails due to a transport error.
@@ -90,17 +108,26 @@ final class NetworkRouteManager: ObservableObject {
               let wanURL = currentConfig.normalizedWANURL else {
             return await resolveRoute(force: true)
         }
-        if let latency = await probeHealth(url: wanURL, timeout: 4.5) {
+        let outcome = await probeHealth(url: wanURL, timeout: 9.0)
+        switch outcome {
+        case .success(let latency):
+            lastDiagnosticMessage = nil
             setRoute(.wan(wanURL), latencyMs: latency)
             return .wan(wanURL)
+        case .failure(let msg):
+            lastDiagnosticMessage = "外网连接失败：\(msg)"
+            setRoute(.offline, latencyMs: nil)
+            return .offline
         }
-        setRoute(.offline, latencyMs: nil)
-        return .offline
     }
 
-    private func performProbe() async -> ActiveRoute {
+    private func performProbe(probeId: UUID) async -> ActiveRoute {
         isProbing = true
-        defer { isProbing = false }
+        defer {
+            if activeProbeId == probeId {
+                isProbing = false
+            }
+        }
 
         if !activeRoute.isConnected {
             activeRoute = .detecting
@@ -108,59 +135,74 @@ final class NetworkRouteManager: ObservableObject {
 
         let lanURL = currentConfig.normalizedLANURL
         let wanURL = currentConfig.normalizedWANURL
+        var errors: [String] = []
+
+        func finish(_ route: ActiveRoute, latency: Int?, diagnostic: String?) -> ActiveRoute {
+            guard !Task.isCancelled, activeProbeId == probeId else {
+                return activeRoute
+            }
+            lastDiagnosticMessage = diagnostic
+            setRoute(route, latencyMs: latency)
+            return route
+        }
 
         switch currentConfig.routePreference {
         case .lanOnly:
             guard let lan = lanURL else {
-                setRoute(.offline, latencyMs: nil)
-                return .offline
+                return finish(.offline, latency: nil, diagnostic: "未配置局域网地址")
             }
-            if let ms = await probeHealth(url: lan, timeout: 2.5) {
-                setRoute(.lan(lan), latencyMs: ms)
-                return .lan(lan)
+            switch await probeHealth(url: lan, timeout: 3.0) {
+            case .success(let ms):
+                return finish(.lan(lan), latency: ms, diagnostic: nil)
+            case .failure(let err):
+                return finish(.offline, latency: nil, diagnostic: "局域网不可达：\(err)")
             }
-            setRoute(.offline, latencyMs: nil)
-            return .offline
 
         case .wanOnly:
             guard let wan = wanURL else {
-                setRoute(.offline, latencyMs: nil)
-                return .offline
+                return finish(.offline, latency: nil, diagnostic: "未配置外网地址")
             }
-            if let ms = await probeHealth(url: wan, timeout: 5.0) {
-                setRoute(.wan(wan), latencyMs: ms)
-                return .wan(wan)
+            switch await probeHealth(url: wan, timeout: 9.0) {
+            case .success(let ms):
+                return finish(.wan(wan), latency: ms, diagnostic: nil)
+            case .failure(let err):
+                return finish(.offline, latency: nil, diagnostic: "外网不可达：\(err)")
             }
-            setRoute(.offline, latencyMs: nil)
-            return .offline
 
         case .auto:
             // On cellular-only networks (no Wi-Fi/Ethernet), skip LAN timeout and go straight to WAN.
             if isOnCellular && !isOnWiFi, let wan = wanURL {
-                if let ms = await probeHealth(url: wan, timeout: 5.0) {
-                    setRoute(.wan(wan), latencyMs: ms)
-                    return .wan(wan)
+                switch await probeHealth(url: wan, timeout: 9.0) {
+                case .success(let ms):
+                    return finish(.wan(wan), latency: ms, diagnostic: nil)
+                case .failure(let err):
+                    errors.append("外网：\(err)")
                 }
             }
 
-            // Always prioritize LAN when Wi-Fi/Ethernet is active or interface state is uncertain.
+            // Prioritize LAN on Wi-Fi/Ethernet or unknown interface state.
             if let lan = lanURL {
-                if let ms = await probeHealth(url: lan, timeout: 1.8) {
-                    setRoute(.lan(lan), latencyMs: ms)
-                    return .lan(lan)
+                switch await probeHealth(url: lan, timeout: 2.0) {
+                case .success(let ms):
+                    return finish(.lan(lan), latency: ms, diagnostic: nil)
+                case .failure(let err):
+                    errors.append("局域网：\(err)")
                 }
             }
+
+            guard !Task.isCancelled else { return activeRoute }
 
             // Fallback to WAN
             if let wan = wanURL {
-                if let ms = await probeHealth(url: wan, timeout: 5.0) {
-                    setRoute(.wan(wan), latencyMs: ms)
-                    return .wan(wan)
+                switch await probeHealth(url: wan, timeout: 9.0) {
+                case .success(let ms):
+                    return finish(.wan(wan), latency: ms, diagnostic: nil)
+                case .failure(let err):
+                    errors.append("外网：\(err)")
                 }
             }
 
-            setRoute(.offline, latencyMs: nil)
-            return .offline
+            return finish(.offline, latency: nil, diagnostic: errors.joined(separator: "；"))
         }
     }
 
@@ -173,30 +215,53 @@ final class NetworkRouteManager: ObservableObject {
         }
     }
 
-    /// Tests `/api/v1/health` (and falls back to `/api/v1/auth/config` if needed) with a strict timeout.
-    func probeHealth(url baseURL: URL, timeout: TimeInterval) async -> Int? {
-        guard let healthURL = URL(string: "/api/v1/health", relativeTo: baseURL)?.absoluteURL else {
-            return nil
+    private enum ProbeResult {
+        case success(Int)
+        case failure(String)
+    }
+
+    /// Tests `/api/v1/health` with a clean timeout and returns latency or error reason.
+    private func probeHealth(url baseURL: URL, timeout: TimeInterval) async -> ProbeResult {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return .failure("地址格式无效")
         }
+        let basePath = components.path == "/" ? "" : components.path
+        components.path = basePath + "/api/v1/health"
+        guard let healthURL = components.url else {
+            return .failure("地址格式无效")
+        }
+
         var request = URLRequest(url: healthURL)
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
 
         let start = Date()
         do {
             let (data, response) = try await probeSession.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return nil
+            guard let http = response as? HTTPURLResponse else {
+                return .failure("无效的服务器响应")
             }
-            if let health = try? JSONDecoder().decode(HealthResponse.self, from: data),
-               health.status.lowercased() == "ok" {
-                return max(1, Int(Date().timeIntervalSince(start) * 1000))
+            if (200...399).contains(http.statusCode) {
+                let elapsed = max(1, Int(Date().timeIntervalSince(start) * 1000))
+                if let health = try? JSONDecoder().decode(HealthResponse.self, from: data),
+                   health.status.lowercased() == "ok" {
+                    return .success(elapsed)
+                }
+                return .success(elapsed)
             }
-            return max(1, Int(Date().timeIntervalSince(start) * 1000))
+            return .failure("HTTP \(http.statusCode)")
+        } catch is CancellationError {
+            return .failure("探测已取消")
+        } catch let urlError as URLError {
+            if urlError.code == .cancelled {
+                return .failure("探测已取消")
+            }
+            return .failure(urlError.localizedDescription)
         } catch {
-            return nil
+            return .failure(error.localizedDescription)
         }
     }
 }

@@ -56,6 +56,12 @@ struct SettingsView: View {
                         }
                     }
 
+                    if let diag = routeManager.lastDiagnosticMessage, !diag.isEmpty, !routeManager.activeRoute.isConnected {
+                        Text(diag)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
                     Button {
                         FolioHaptics.light()
                         Task { await appState.switchNetworkRouteAndRefresh() }
@@ -144,10 +150,11 @@ struct SettingsView: View {
 
                     Button {
                         appState.api.clearCoverCache()
+                        appState.api.clearResponseCache()
                         FolioHaptics.success()
                         showCacheCleared = true
                     } label: {
-                        Label(showCacheCleared ? "封面缓存已清理" : "清理封面图片缓存", systemImage: "photo.on.rectangle.angled")
+                        Label(showCacheCleared ? "封面与页面缓存已清理" : "清理封面与页面缓存", systemImage: "photo.on.rectangle.angled")
                     }
                 }
 

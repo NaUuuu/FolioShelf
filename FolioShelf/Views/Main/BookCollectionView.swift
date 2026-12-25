@@ -16,12 +16,11 @@ struct BookCollectionView: View {
 
     @State private var selectedSort: BookSortOption
     @AppStorage("folioshelf.library.isGrid") private var isGridView: Bool = true
-    @State private var selectedBookId: Int?
 
     private let gridColumns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top)
     ]
 
     init(query: BookCollectionQuery) {
@@ -40,7 +39,7 @@ struct BookCollectionView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Button("重试") {
-                            Task { await reload() }
+                            Task { await reload(forceRefresh: true) }
                         }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
@@ -69,9 +68,7 @@ struct BookCollectionView: View {
                     if isGridView {
                         LazyVGrid(columns: gridColumns, spacing: 18) {
                             ForEach(books) { book in
-                                Button {
-                                    selectedBookId = book.id
-                                } label: {
+                                NavigationLink(value: AppRoute.bookDetail(book.id)) {
                                     CompactBookCard(
                                         book: book,
                                         badgeText: query.seriesId != nil
@@ -89,9 +86,7 @@ struct BookCollectionView: View {
                     } else {
                         LazyVStack(spacing: 10) {
                             ForEach(books) { book in
-                                Button {
-                                    selectedBookId = book.id
-                                } label: {
+                                NavigationLink(value: AppRoute.bookDetail(book.id)) {
                                     BookListRow(book: book)
                                 }
                                 .buttonStyle(.plain)
@@ -117,19 +112,16 @@ struct BookCollectionView: View {
         .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
         .navigationTitle(query.title)
         .navigationBarTitleDisplayMode(.large)
-        .navigationDestination(item: $selectedBookId) { bookId in
-            BookDetailView(bookId: bookId)
-        }
         .refreshable {
-            await reload()
+            await reload(forceRefresh: true)
         }
         .task {
             if books.isEmpty {
-                await reload()
+                await reload(forceRefresh: false)
             }
         }
         .onChange(of: selectedSort) { _, _ in
-            Task { await reload() }
+            Task { await reload(forceRefresh: false) }
         }
     }
 
@@ -193,12 +185,12 @@ struct BookCollectionView: View {
         .padding(.horizontal, 20)
     }
 
-    private func fetchPage(_ page: Int) async throws -> BookListResponse {
+    private func fetchPage(_ page: Int, forceRefresh: Bool) async throws -> BookListResponse {
         if let shelfId = query.shelfId {
-            return try await appState.api.fetchShelfBooks(shelfId: shelfId, page: page, perPage: 30, sort: selectedSort.rawValue)
+            return try await appState.api.fetchShelfBooks(shelfId: shelfId, page: page, perPage: 30, sort: selectedSort.rawValue, forceRefresh: forceRefresh)
         }
         if let magicId = query.magicShelfId {
-            return try await appState.api.fetchMagicShelfBooks(shelfId: magicId, page: page, perPage: 30, sort: selectedSort)
+            return try await appState.api.fetchMagicShelfBooks(shelfId: magicId, page: page, perPage: 30, sort: selectedSort, forceRefresh: forceRefresh)
         }
         return try await appState.api.fetchBooks(
             page: page,
@@ -211,11 +203,12 @@ struct BookCollectionView: View {
             publisherId: query.publisherId,
             languageCode: query.languageCode,
             ratingId: query.ratingId,
-            format: query.format
+            format: query.format,
+            forceRefresh: forceRefresh
         )
     }
 
-    private func reload() async {
+    private func reload(forceRefresh: Bool) async {
         isLoading = true
         errorMessage = nil
         currentPage = 1
@@ -223,7 +216,7 @@ struct BookCollectionView: View {
         defer { isLoading = false }
 
         do {
-            let resp = try await fetchPage(1)
+            let resp = try await fetchPage(1, forceRefresh: forceRefresh)
             books = resp.items
             totalCount = resp.total
             hasMore = books.count < resp.total && !resp.items.isEmpty
@@ -241,7 +234,7 @@ struct BookCollectionView: View {
             isLoadingMore = true
             defer { isLoadingMore = false }
             let nextPage = currentPage + 1
-            if let resp = try? await fetchPage(nextPage) {
+            if let resp = try? await fetchPage(nextPage, forceRefresh: false) {
                 let existing = Set(books.map(\.id))
                 let fresh = resp.items.filter { !existing.contains($0.id) }
                 books.append(contentsOf: fresh)

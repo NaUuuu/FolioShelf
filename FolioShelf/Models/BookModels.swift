@@ -582,6 +582,168 @@ struct BookCollectionQuery: Hashable, Identifiable {
     var magicShelfId: Int? = nil
 }
 
+// MARK: - Reading Status
+
+enum ReadStatusOption: String, CaseIterable, Identifiable, Codable {
+    case unread = "unread"
+    case inProgress = "in_progress"
+    case finished = "finished"
+    case onHold = "on_hold"
+    case didNotFinish = "did_not_finish"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .unread: return "未读"
+        case .inProgress: return "在读"
+        case .finished: return "已读"
+        case .onHold: return "搁置"
+        case .didNotFinish: return "弃读"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .unread: return "book.closed"
+        case .inProgress: return "book.pages"
+        case .finished: return "checkmark.circle.fill"
+        case .onHold: return "pause.circle"
+        case .didNotFinish: return "xmark.circle"
+        }
+    }
+
+    static var primaryOptions: [ReadStatusOption] {
+        [.unread, .inProgress, .finished]
+    }
+
+    static func resolve(readStatus: String?, read: Bool, inProgress: Bool) -> ReadStatusOption {
+        if let raw = readStatus, let parsed = ReadStatusOption(rawValue: raw) {
+            return parsed
+        }
+        if read { return .finished }
+        if inProgress { return .inProgress }
+        return .unread
+    }
+}
+
+// MARK: - Unified Navigation Route
+
+enum AppRoute: Hashable {
+    case bookDetail(Int)
+    case collection(BookCollectionQuery)
+    case category(BrowseCategoryKind)
+}
+
+// MARK: - Multilingual Index Section Classifier (Pinyin / Latin / Kana / Hangul)
+
+enum IndexSectionClassifier {
+    private static let hangulInitials: [String] = [
+        "ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ",
+        "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"
+    ]
+
+    private static let hangulCanonical: [String: String] = [
+        "ㄲ": "ㄱ", "ㄸ": "ㄷ", "ㅃ": "ㅂ", "ㅆ": "ㅅ", "ㅉ": "ㅈ"
+    ]
+
+    private static let kanaOrder = ["あ", "か", "さ", "た", "な", "は", "ま", "や", "ら", "わ"]
+    private static let hangulOrder = ["ㄱ", "ㄴ", "ㄷ", "ㄹ", "ㅁ", "ㅂ", "ㅅ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"]
+
+    static func sectionKey(for name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "#" }
+
+        // Find the first meaningful alphanumeric / CJK / Kana / Hangul scalar
+        guard let scalar = trimmed.unicodeScalars.first(where: { isIndexableScalar($0) }) else {
+            return "#"
+        }
+        let v = scalar.value
+
+        // 1. ASCII / Latin letters
+        if (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v) {
+            return String(scalar).uppercased()
+        }
+        if (0x00C0...0x024F).contains(v) {
+            let folded = String(scalar).folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).uppercased()
+            if let ch = folded.first, ch >= "A" && ch <= "Z" {
+                return String(ch)
+            }
+        }
+
+        // 2. Japanese Hiragana & Katakana (map Katakana -> Hiragana row)
+        if (0x3041...0x3096).contains(v) || (0x30A1...0x30F6).contains(v) {
+            let hira = (0x30A1...0x30F6).contains(v) ? (v - 0x60) : v
+            return kanaRow(forHiragana: hira)
+        }
+
+        // 3. Korean Hangul Syllables (AC00..D7A3) & Compatibility Jamo (3131..314E)
+        if (0xAC00...0xD7A3).contains(v) {
+            let idx = Int((v - 0xAC00) / 588)
+            if idx >= 0 && idx < hangulInitials.count {
+                let raw = hangulInitials[idx]
+                return hangulCanonical[raw] ?? raw
+            }
+        }
+        if (0x3131...0x314E).contains(v) {
+            let ch = String(scalar)
+            return hangulCanonical[ch] ?? ch
+        }
+
+        // 4. Chinese Hanzi -> Pinyin initial letter A-Z via Foundation CFStringTransform
+        if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) {
+            let mutable = NSMutableString(string: String(scalar)) as CFMutableString
+            if CFStringTransform(mutable, nil, kCFStringTransformToLatin, false) {
+                CFStringTransform(mutable, nil, kCFStringTransformStripCombiningMarks, false)
+                let latin = (mutable as String).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if let first = latin.first, first >= "A" && first <= "Z" {
+                    return String(first)
+                }
+            }
+        }
+
+        return "#"
+    }
+
+    static func sortOrderRank(for key: String) -> Int {
+        if key.count == 1, let ascii = key.utf8.first, ascii >= 65 && ascii <= 90 {
+            return Int(ascii - 65) // 0...25 (A-Z)
+        }
+        if let kIdx = kanaOrder.firstIndex(of: key) {
+            return 100 + kIdx
+        }
+        if let hIdx = hangulOrder.firstIndex(of: key) {
+            return 200 + hIdx
+        }
+        return 999 // #
+    }
+
+    private static func isIndexableScalar(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        if (0x30...0x39).contains(v) { return true }
+        if (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v) || (0x00C0...0x024F).contains(v) { return true }
+        if (0x3041...0x3096).contains(v) || (0x30A1...0x30F6).contains(v) { return true }
+        if (0xAC00...0xD7A3).contains(v) || (0x3131...0x314E).contains(v) { return true }
+        if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) { return true }
+        return false
+    }
+
+    private static func kanaRow(forHiragana v: UInt32) -> String {
+        switch v {
+        case 0x3041...0x304A: return "あ"
+        case 0x304B...0x3054: return "か"
+        case 0x3055...0x305E: return "さ"
+        case 0x305F...0x3069: return "た"
+        case 0x306A...0x306E: return "な"
+        case 0x306F...0x307D: return "は"
+        case 0x307E...0x3082: return "ま"
+        case 0x3083...0x3088: return "や"
+        case 0x3089...0x308D: return "ら"
+        default: return "わ"
+        }
+    }
+}
+
 // MARK: - HTML Description Cleaner
 
 enum HTMLTextCleaner {

@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct DownloadsView: View {
+    var rootRefreshTrigger: Int = 0
+
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var downloadStore: DownloadHistoryStore
     @Environment(\.colorScheme) private var colorScheme
@@ -10,7 +12,6 @@ struct DownloadsView: View {
     @State private var showShareSheet: Bool = false
     @State private var showClearConfirm: Bool = false
     @State private var showLimitSheet: Bool = false
-    @State private var selectedBookId: Int?
 
     private var filteredRecords: [DownloadRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -23,62 +24,67 @@ struct DownloadsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
-                headerBar
-                storageSummaryCard
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    Color.clear.frame(height: 1).id("DOWNLOADS_TOP")
+                    headerBar
+                    storageSummaryCard
 
-                if !downloadStore.records.isEmpty {
-                    searchBar
-                }
-
-                if downloadStore.records.isEmpty {
-                    emptyStateCard
-                } else if filteredRecords.isEmpty {
-                    Text("没有找到匹配的下载记录")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 50)
-                } else {
-                    LazyVStack(spacing: 12) {
-                        ForEach(filteredRecords) { record in
-                            downloadRecordRow(record)
-                        }
+                    if !downloadStore.records.isEmpty {
+                        searchBar
                     }
-                    .padding(.horizontal, 20)
+
+                    if downloadStore.records.isEmpty {
+                        emptyStateCard
+                    } else if filteredRecords.isEmpty {
+                        Text("没有找到匹配的下载记录")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 50)
+                    } else {
+                        LazyVStack(spacing: 12) {
+                            ForEach(filteredRecords) { record in
+                                downloadRecordRow(record)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    }
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 108)
+            }
+            .scrollIndicators(.hidden)
+            .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .onChange(of: rootRefreshTrigger) { _, _ in
+                withAnimation(.easeOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("DOWNLOADS_TOP", anchor: .top)
                 }
             }
-            .padding(.top, 8)
-            .padding(.bottom, 108)
-        }
-        .scrollIndicators(.hidden)
-        .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
-        .toolbar(.hidden, for: .navigationBar)
-        .navigationDestination(item: $selectedBookId) { bookId in
-            BookDetailView(bookId: bookId)
-        }
-        .sheet(isPresented: $showShareSheet) {
-            if let shareURL {
-                ShareSheet(activityItems: [shareURL])
-                    .presentationDetents([.medium, .large])
-            }
-        }
-        .sheet(isPresented: $showLimitSheet) {
-            HistoryLimitSheet()
-                .environmentObject(downloadStore)
-                .presentationDetents([.height(340)])
-        }
-        .alert("清空下载历史", isPresented: $showClearConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("全部删除", role: .destructive) {
-                FolioHaptics.medium()
-                withAnimation {
-                    downloadStore.clearAll()
+            .sheet(isPresented: $showShareSheet) {
+                if let shareURL {
+                    ShareSheet(activityItems: [shareURL])
+                        .presentationDetents([.medium, .large])
                 }
             }
-        } message: {
-            Text("将删除所有本地保存的电子书文件及历史记录，此操作不可撤销。")
+            .sheet(isPresented: $showLimitSheet) {
+                HistoryLimitSheet()
+                    .environmentObject(downloadStore)
+                    .presentationDetents([.height(340)])
+            }
+            .alert("清空下载历史", isPresented: $showClearConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("全部删除", role: .destructive) {
+                    FolioHaptics.medium()
+                    withAnimation {
+                        downloadStore.clearAll()
+                    }
+                }
+            } message: {
+                Text("将删除所有本地保存的电子书文件及历史记录，此操作不可撤销。")
+            }
         }
     }
 
@@ -107,7 +113,7 @@ struct DownloadsView: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
     private var storageSummaryCard: some View {
@@ -157,6 +163,8 @@ struct DownloadsView: View {
                             .font(.caption2.weight(.semibold))
                         Text("设置上限")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(FolioTheme.accent)
                     .padding(.horizontal, 10)
@@ -195,66 +203,15 @@ struct DownloadsView: View {
 
     private func downloadRecordRow(_ record: DownloadRecord) -> some View {
         HStack(spacing: 14) {
-            Button {
+            Group {
                 if appState.isAuthenticated {
-                    selectedBookId = record.bookId
-                }
-            } label: {
-                BookCoverView(
-                    coverPath: nil,
-                    title: record.title,
-                    author: record.authors,
-                    cornerRadius: 10,
-                    localFallbackImage: downloadStore.localCoverImage(for: record)
-                )
-                .frame(width: 58)
-            }
-            .buttonStyle(.plain)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Button {
-                    if appState.isAuthenticated {
-                        selectedBookId = record.bookId
+                    NavigationLink(value: AppRoute.bookDetail(record.bookId)) {
+                        recordInfoContent(record)
                     }
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(record.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        Text(record.authors)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    .buttonStyle(.plain)
+                } else {
+                    recordInfoContent(record)
                 }
-                .buttonStyle(.plain)
-
-                HStack(spacing: 6) {
-                    Text(record.format.uppercased())
-                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(FolioTheme.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(FolioTheme.accent.opacity(0.14)))
-
-                    Text(record.formattedSize)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-
-                    Label(record.actionKind.label, systemImage: record.actionKind.systemImage)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Text(record.formattedDate)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -301,20 +258,59 @@ struct DownloadsView: View {
                 Label("分享电子书", systemImage: "square.and.arrow.up")
             }
 
-            if appState.isAuthenticated {
-                Button {
-                    selectedBookId = record.bookId
-                } label: {
-                    Label("查看书籍详情", systemImage: "book")
-                }
-            }
-
             Button(role: .destructive) {
                 withAnimation {
                     downloadStore.delete(record)
                 }
             } label: {
                 Label("从历史与本地删除", systemImage: "trash")
+            }
+        }
+    }
+
+    private func recordInfoContent(_ record: DownloadRecord) -> some View {
+        HStack(spacing: 14) {
+            BookCoverView(
+                coverPath: nil,
+                title: record.title,
+                author: record.authors,
+                cornerRadius: 8,
+                alignment: .center,
+                localFallbackImage: downloadStore.localCoverImage(for: record)
+            )
+            .frame(width: 56, height: 84)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(record.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                Text(record.authors)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    FormatBadgePill(text: record.format.uppercased())
+
+                    Text(record.formattedSize)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+
+                    Label(record.actionKind.label, systemImage: record.actionKind.systemImage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Text(record.formattedDate)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
         }
     }

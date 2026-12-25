@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct LibraryView: View {
+    var rootRefreshTrigger: Int = 0
+
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var routeManager: NetworkRouteManager
     @Environment(\.colorScheme) private var colorScheme
@@ -17,133 +19,129 @@ struct LibraryView: View {
     @State private var selectedSort: BookSortOption = .newest
     @AppStorage("folioshelf.library.isGrid") private var isGridView: Bool = true
 
-    @State private var selectedBookId: Int?
-    @State private var selectedCategory: BrowseCategoryKind?
-
     private let gridColumns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top)
     ]
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
-                headerBar
-                categoryStrip
-                filterAndSortBar
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    Color.clear.frame(height: 1).id("LIBRARY_TOP")
+                    headerBar
+                    categoryStrip
+                    filterAndSortBar
 
-                if let errorMessage, books.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.title2)
-                            .foregroundStyle(.orange)
-                        Text(errorMessage)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        Button("重新加载") {
-                            Task { await reloadBooks() }
+                    if let errorMessage, books.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            Text(errorMessage)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            Button("重新加载") {
+                                Task { await reloadBooks(forceRefresh: true) }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .liquidGlassCapsule(isSelected: true)
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .liquidGlassCapsule(isSelected: true)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .liquidGlassCard(cornerRadius: 22, padding: 24)
-                    .padding(.horizontal, 20)
-                } else if isLoading && books.isEmpty {
-                    ProgressView("加载书库中…")
+                        .frame(maxWidth: .infinity)
+                        .liquidGlassCard(cornerRadius: 22, padding: 24)
+                        .padding(.horizontal, 20)
+                    } else if isLoading && books.isEmpty {
+                        ProgressView("加载书库中…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 70)
+                    } else if books.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "books.vertical")
+                                .font(.system(size: 38))
+                                .foregroundStyle(.secondary)
+                            Text("当前筛选下暂无书籍")
+                                .font(.headline)
+                            Text("尝试切换其他筛选条件或分类")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 70)
-                } else if books.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "books.vertical")
-                            .font(.system(size: 38))
-                            .foregroundStyle(.secondary)
-                        Text("当前筛选下暂无书籍")
-                            .font(.headline)
-                        Text("尝试切换其他筛选条件或分类")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 70)
-                } else {
-                    if isGridView {
-                        LazyVGrid(columns: gridColumns, spacing: 18) {
-                            ForEach(books) { book in
-                                Button {
-                                    selectedBookId = book.id
-                                } label: {
-                                    CompactBookCard(
-                                        book: book,
-                                        badgeText: book.series.map { s in
-                                            s + (book.seriesIndexFormatted.map { " \($0)" } ?? "")
-                                        }
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .onAppear {
-                                    loadMoreIfNeeded(current: book)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 20)
                     } else {
-                        LazyVStack(spacing: 10) {
-                            ForEach(books) { book in
-                                Button {
-                                    selectedBookId = book.id
-                                } label: {
-                                    BookListRow(book: book)
-                                }
-                                .buttonStyle(.plain)
-                                .onAppear {
-                                    loadMoreIfNeeded(current: book)
+                        if isGridView {
+                            LazyVGrid(columns: gridColumns, spacing: 18) {
+                                ForEach(books) { book in
+                                    NavigationLink(value: AppRoute.bookDetail(book.id)) {
+                                        CompactBookCard(
+                                            book: book,
+                                            badgeText: book.series.map { s in
+                                                s + (book.seriesIndexFormatted.map { " \($0)" } ?? "")
+                                            }
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .onAppear {
+                                        loadMoreIfNeeded(current: book)
+                                    }
                                 }
                             }
+                            .padding(.horizontal, 20)
+                        } else {
+                            LazyVStack(spacing: 10) {
+                                ForEach(books) { book in
+                                    NavigationLink(value: AppRoute.bookDetail(book.id)) {
+                                        BookListRow(book: book)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .onAppear {
+                                        loadMoreIfNeeded(current: book)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 20)
                         }
-                        .padding(.horizontal, 20)
-                    }
 
-                    if isLoadingMore {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                            Spacer()
+                        if isLoadingMore {
+                            HStack {
+                                Spacer()
+                                ProgressView()
+                                Spacer()
+                            }
+                            .padding(.vertical, 16)
                         }
-                        .padding(.vertical, 16)
                     }
                 }
+                .padding(.top, 4)
+                .padding(.bottom, 108)
             }
-            .padding(.top, 8)
-            .padding(.bottom, 108)
-        }
-        .scrollIndicators(.hidden)
-        .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
-        .toolbar(.hidden, for: .navigationBar)
-        .refreshable {
-            await reloadBooks()
-        }
-        .navigationDestination(item: $selectedBookId) { bookId in
-            BookDetailView(bookId: bookId)
-        }
-        .navigationDestination(item: $selectedCategory) { kind in
-            CategoryBrowseView(kind: kind)
-        }
-        .task(id: appState.libraryRefreshToken) {
-            if books.isEmpty {
-                await reloadBooks()
+            .scrollIndicators(.hidden)
+            .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .refreshable {
+                await reloadBooks(forceRefresh: true)
             }
-        }
-        .onChange(of: selectedFilter) { _, _ in
-            Task { await reloadBooks() }
-        }
-        .onChange(of: selectedSort) { _, _ in
-            Task { await reloadBooks() }
+            .onChange(of: rootRefreshTrigger) { _, _ in
+                withAnimation(.easeOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("LIBRARY_TOP", anchor: .top)
+                }
+                Task { await reloadBooks(forceRefresh: true) }
+            }
+            .task(id: appState.libraryRefreshToken) {
+                if books.isEmpty {
+                    await reloadBooks(forceRefresh: false)
+                }
+            }
+            .onChange(of: selectedFilter) { _, _ in
+                Task { await reloadBooks(forceRefresh: false) }
+            }
+            .onChange(of: selectedSort) { _, _ in
+                Task { await reloadBooks(forceRefresh: false) }
+            }
         }
     }
 
@@ -160,7 +158,7 @@ struct LibraryView: View {
             RouteStatusPill(routeManager: routeManager) {
                 Task {
                     await appState.switchNetworkRouteAndRefresh()
-                    await reloadBooks()
+                    await reloadBooks(forceRefresh: true)
                 }
             }
             Button {
@@ -176,7 +174,7 @@ struct LibraryView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
     private var categoryStrip: some View {
@@ -189,10 +187,7 @@ struct LibraryView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(BrowseCategoryKind.allCases) { kind in
-                        Button {
-                            FolioHaptics.light()
-                            selectedCategory = kind
-                        } label: {
+                        NavigationLink(value: AppRoute.category(kind)) {
                             HStack(spacing: 6) {
                                 Image(systemName: kind.systemImage)
                                     .font(.caption.weight(.semibold))
@@ -200,6 +195,8 @@ struct LibraryView: View {
                                 Text(kind.title)
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .padding(.horizontal, 13)
                             .padding(.vertical, 9)
@@ -209,7 +206,7 @@ struct LibraryView: View {
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 2)
+                .padding(.vertical, 4)
             }
         }
     }
@@ -227,6 +224,8 @@ struct LibraryView: View {
                             Text(option.title)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(selected ? .white : .primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 13)
                                 .padding(.vertical, 7)
                                 .liquidGlassCapsule(isSelected: selected)
@@ -235,6 +234,7 @@ struct LibraryView: View {
                     }
                 }
                 .padding(.horizontal, 20)
+                .padding(.vertical, 3)
             }
 
             HStack(spacing: 10) {
@@ -291,7 +291,7 @@ struct LibraryView: View {
         }
     }
 
-    private func reloadBooks() async {
+    private func reloadBooks(forceRefresh: Bool) async {
         isLoading = true
         errorMessage = nil
         currentPage = 1
@@ -303,7 +303,8 @@ struct LibraryView: View {
                 page: 1,
                 perPage: 30,
                 sort: selectedSort,
-                filter: selectedFilter.queryValue
+                filter: selectedFilter.queryValue,
+                forceRefresh: forceRefresh
             )
             books = resp.items
             totalCount = resp.total

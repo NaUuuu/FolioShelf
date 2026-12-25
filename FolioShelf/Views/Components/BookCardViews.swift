@@ -4,39 +4,55 @@ import SwiftUI
 
 struct HeroDiscoverCard: View {
     let book: BookSummary
+    @EnvironmentObject private var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
 
+    private var visibleFormats: [String] {
+        Array(book.formats.prefix(2))
+    }
+
+    private var extraFormatsCount: Int {
+        max(0, book.formats.count - 2)
+    }
+
     var body: some View {
-        HStack(spacing: 16) {
+        let status = appState.effectiveReadStatus(for: book)
+        HStack(spacing: 14) {
             BookCoverView(
                 coverPath: book.highResCoverUrl ?? book.coverUrl,
                 title: book.title,
                 author: book.authorsDisplay,
-                cornerRadius: 14
+                cornerRadius: 12,
+                alignment: .center
             )
-            .frame(width: 112)
+            .frame(width: 108, height: 162)
 
-            VStack(alignment: .leading, spacing: 8) {
-                if let series = book.series, !series.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "books.vertical")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(series)
-                            .lineLimit(1)
-                        if let idx = book.seriesIndexFormatted {
-                            Text(idx)
-                                .fontWeight(.bold)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    if let series = book.series, !series.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "books.vertical")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(series)
+                                .lineLimit(1)
+                            if let idx = book.seriesIndexFormatted {
+                                Text(idx)
+                                    .fontWeight(.bold)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                         }
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(FolioTheme.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(FolioTheme.accent.opacity(0.14)))
-                } else {
-                    Text("精选推荐")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(FolioTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(FolioTheme.accent.opacity(0.13)))
+                    } else {
+                        Text("精选推荐")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(FolioTheme.accent)
+                    }
+
+                    ReadStatusBadge(status: status)
                 }
 
                 Text(book.title)
@@ -53,17 +69,13 @@ struct HeroDiscoverCard: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 6) {
-                    ForEach(book.formats.prefix(3), id: \.self) { fmt in
-                        Text(fmt.uppercased())
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule().fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
-                            )
+                    ForEach(visibleFormats, id: \.self) { fmt in
+                        FormatBadgePill(text: fmt.uppercased())
                     }
-                    Spacer()
+                    if extraFormatsCount > 0 {
+                        FormatBadgePill(text: "+\(extraFormatsCount)")
+                    }
+                    Spacer(minLength: 4)
                     Image(systemName: "chevron.right.circle.fill")
                         .font(.title3)
                         .foregroundStyle(FolioTheme.accent.opacity(0.85))
@@ -71,24 +83,9 @@ struct HeroDiscoverCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(16)
-        .frame(height: 196)
-        .background {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .fill(FolioTheme.cardTint(for: colorScheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .strokeBorder(FolioTheme.borderGradient(for: colorScheme), lineWidth: 1.0)
-                )
-                .shadow(
-                    color: colorScheme == .dark ? Color.black.opacity(0.4) : Color.black.opacity(0.08),
-                    radius: 18, x: 0, y: 10
-                )
-        }
+        .padding(15)
+        .frame(height: 194)
+        .liquidGlassCard(cornerRadius: 24, padding: 0)
     }
 }
 
@@ -100,26 +97,28 @@ struct CompactBookCard: View {
     var badgeTint: Color = FolioTheme.accent
     var coverWidth: CGFloat? = nil
 
+    @EnvironmentObject private var appState: AppState
+
     var body: some View {
+        let status = appState.effectiveReadStatus(for: book)
         VStack(alignment: .leading, spacing: 7) {
             ZStack(alignment: .topTrailing) {
                 BookCoverView(
                     coverPath: book.coverUrl,
                     title: book.title,
                     author: book.authorsDisplay,
-                    cornerRadius: 11
+                    cornerRadius: 10,
+                    alignment: .bottom
                 )
 
-                if let fmt = book.formats.first {
-                    Text(fmt.uppercased())
-                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                if status != .unread {
+                    let color = FolioTheme.statusColor(for: status)
+                    Image(systemName: status.systemImage)
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule().fill(Color.black.opacity(0.62))
-                        )
-                        .padding(6)
+                        .padding(4.5)
+                        .background(Circle().fill(color.opacity(0.92)))
+                        .padding(5)
                 }
             }
 
@@ -142,6 +141,7 @@ struct CompactBookCard: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(width: coverWidth, alignment: .topLeading)
         .frame(maxWidth: coverWidth == nil ? .infinity : nil, alignment: .topLeading)
@@ -152,24 +152,30 @@ struct CompactBookCard: View {
 
 struct BookListRow: View {
     let book: BookSummary
-    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var appState: AppState
 
     var body: some View {
+        let status = appState.effectiveReadStatus(for: book)
         HStack(spacing: 14) {
             BookCoverView(
                 coverPath: book.coverUrl,
                 title: book.title,
                 author: book.authorsDisplay,
-                cornerRadius: 9
+                cornerRadius: 8,
+                alignment: .center
             )
-            .frame(width: 56)
+            .frame(width: 56, height: 84)
 
             VStack(alignment: .leading, spacing: 5) {
-                Text(book.title)
-                    .font(.system(.subheadline, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                HStack(alignment: .top, spacing: 6) {
+                    Text(book.title)
+                        .font(.system(.subheadline, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    ReadStatusBadge(status: status)
+                }
 
                 Text(book.authorsDisplay)
                     .font(.caption)
@@ -184,15 +190,11 @@ struct BookListRow: View {
                             .lineLimit(1)
                     }
 
-                    ForEach(book.formats.prefix(3), id: \.self) { fmt in
-                        Text(fmt.uppercased())
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule().fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
-                            )
+                    ForEach(book.formats.prefix(2), id: \.self) { fmt in
+                        FormatBadgePill(text: fmt.uppercased())
+                    }
+                    if book.formats.count > 2 {
+                        FormatBadgePill(text: "+\(book.formats.count - 2)")
                     }
                 }
             }
@@ -240,6 +242,8 @@ struct ShelfSectionHeader: View {
                         }
                         Text(trailingLabel)
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(FolioTheme.accent)
                     .padding(.horizontal, 11)

@@ -10,8 +10,8 @@ enum FolioTheme {
         if scheme == .dark {
             return LinearGradient(
                 colors: [
-                    Color(red: 0.06, green: 0.065, blue: 0.08),
-                    Color(red: 0.09, green: 0.095, blue: 0.115),
+                    Color(red: 0.055, green: 0.06, blue: 0.075),
+                    Color(red: 0.08, green: 0.085, blue: 0.105),
                     Color(red: 0.05, green: 0.055, blue: 0.07)
                 ],
                 startPoint: .topLeading,
@@ -20,9 +20,9 @@ enum FolioTheme {
         } else {
             return LinearGradient(
                 colors: [
-                    Color(red: 0.985, green: 0.978, blue: 0.965),
-                    Color(red: 0.958, green: 0.952, blue: 0.942),
-                    Color(red: 0.975, green: 0.972, blue: 0.968)
+                    Color(red: 0.985, green: 0.980, blue: 0.970),
+                    Color(red: 0.962, green: 0.958, blue: 0.950),
+                    Color(red: 0.978, green: 0.975, blue: 0.970)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -30,17 +30,21 @@ enum FolioTheme {
         }
     }
 
-    static func cardTint(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.62)
+    static func cardFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.075) : Color.white.opacity(0.78)
+    }
+
+    static func pillFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.09) : Color.white.opacity(0.84)
     }
 
     static func borderGradient(for scheme: ColorScheme) -> LinearGradient {
         if scheme == .dark {
             return LinearGradient(
                 colors: [
-                    Color.white.opacity(0.28),
-                    Color.white.opacity(0.08),
-                    Color.white.opacity(0.16)
+                    Color.white.opacity(0.22),
+                    Color.white.opacity(0.06),
+                    Color.white.opacity(0.12)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -48,13 +52,23 @@ enum FolioTheme {
         } else {
             return LinearGradient(
                 colors: [
-                    Color.white.opacity(0.92),
-                    Color.white.opacity(0.35),
-                    Color.black.opacity(0.07)
+                    Color.white.opacity(0.95),
+                    Color.black.opacity(0.045),
+                    Color.black.opacity(0.075)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
+        }
+    }
+
+    static func statusColor(for status: ReadStatusOption) -> Color {
+        switch status {
+        case .unread: return .secondary
+        case .inProgress: return .blue
+        case .finished: return .green
+        case .onHold: return .orange
+        case .didNotFinish: return .gray
         }
     }
 }
@@ -69,18 +83,19 @@ struct LiquidGlassCardModifier: ViewModifier {
             .padding(padding)
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .overlay(
+                    .fill(FolioTheme.cardFill(for: colorScheme))
+                    .background(
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(FolioTheme.cardTint(for: colorScheme))
+                            .fill(.ultraThinMaterial)
                     )
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(FolioTheme.borderGradient(for: colorScheme), lineWidth: 0.9)
+                            .strokeBorder(FolioTheme.borderGradient(for: colorScheme), lineWidth: 0.65)
                     )
                     .shadow(
-                        color: colorScheme == .dark ? Color.black.opacity(0.38) : Color.black.opacity(0.07),
-                        radius: 16, x: 0, y: 8
+                        color: colorScheme == .dark ? Color.black.opacity(0.22) : Color.black.opacity(0.035),
+                        radius: 10, x: 0, y: 3
                     )
             }
     }
@@ -94,38 +109,41 @@ struct LiquidGlassCapsuleModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                Capsule(style: .continuous)
-                    .fill(isSelected ? AnyShapeStyle(tintColor) : AnyShapeStyle(.ultraThinMaterial))
-                    .overlay {
-                        if !isSelected {
-                            Capsule(style: .continuous)
-                                .fill(FolioTheme.cardTint(for: colorScheme))
-                        } else {
+                if isSelected {
+                    Capsule(style: .continuous)
+                        .fill(tintColor)
+                        .overlay(
                             Capsule(style: .continuous)
                                 .fill(
                                     LinearGradient(
-                                        colors: [Color.white.opacity(0.28), Color.clear],
+                                        colors: [Color.white.opacity(0.24), Color.clear],
                                         startPoint: .top,
                                         endPoint: .bottom
                                     )
                                 )
-                        }
-                    }
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(
-                                isSelected
-                                    ? LinearGradient(colors: [Color.white.opacity(0.45), Color.clear], startPoint: .top, endPoint: .bottom)
-                                    : FolioTheme.borderGradient(for: colorScheme),
-                                lineWidth: 0.85
-                            )
-                    )
-                    .shadow(
-                        color: isSelected
-                            ? tintColor.opacity(0.28)
-                            : (colorScheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.05)),
-                        radius: isSelected ? 10 : 8, x: 0, y: 4
-                    )
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.32), lineWidth: 0.6)
+                        )
+                        .shadow(color: tintColor.opacity(0.18), radius: 6, x: 0, y: 2)
+                } else {
+                    Capsule(style: .continuous)
+                        .fill(FolioTheme.pillFill(for: colorScheme))
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(.ultraThinMaterial)
+                        )
+                        .clipShape(Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(FolioTheme.borderGradient(for: colorScheme), lineWidth: 0.6)
+                        )
+                        .shadow(
+                            color: colorScheme == .dark ? Color.black.opacity(0.16) : Color.black.opacity(0.025),
+                            radius: 4, x: 0, y: 1.5
+                        )
+                }
             }
     }
 }
@@ -149,6 +167,10 @@ enum FolioHaptics {
 
     static func medium() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    static func selection() {
+        UISelectionFeedbackGenerator().selectionChanged()
     }
 
     static func success() {
@@ -188,7 +210,6 @@ struct RouteStatusPill: View {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 7, height: 7)
-                        .shadow(color: statusColor.opacity(0.6), radius: 3)
                 }
                 Image(systemName: routeManager.activeRoute.systemImage)
                     .font(.caption2.weight(.semibold))
@@ -196,10 +217,14 @@ struct RouteStatusPill: View {
                 Text(routeManager.activeRoute.badgeText)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if let ms = routeManager.lastLatencyMs, routeManager.activeRoute.isConnected {
                     Text("\(ms)ms")
                         .font(.system(size: 10, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.horizontal, 10)
@@ -211,14 +236,15 @@ struct RouteStatusPill: View {
     }
 }
 
-// MARK: - Authenticated Book Cover View
+// MARK: - Non-Cropping Uniform-Slot Book Cover View
 
 struct BookCoverView: View {
     let coverPath: String?
     let title: String
     let author: String
-    var cornerRadius: CGFloat = 12
+    var cornerRadius: CGFloat = 10
     var showSpineEffect: Bool = true
+    var alignment: Alignment = .bottom
     var localFallbackImage: UIImage? = nil
 
     @EnvironmentObject private var appState: AppState
@@ -241,65 +267,116 @@ struct BookCoverView: View {
     }
 
     var body: some View {
-        ZStack {
-            if let img = displayImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                LinearGradient(colors: placeholderPalette, startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .overlay(
-                        VStack(alignment: .leading, spacing: 6) {
-                            Spacer()
-                            Text(title)
-                                .font(.system(.caption, design: .serif, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.95))
-                                .lineLimit(3)
-                            if !author.isEmpty {
-                                Text(author)
-                                    .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.75))
-                                    .lineLimit(1)
+        // Strict 2:3 container slot ensures uniform grid/shelf geometry with ZERO overlap.
+        // Inside, the artwork uses `.scaledToFit()` so NO cover is ever cropped.
+        Color.clear
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .overlay(alignment: alignment) {
+                if let img = displayImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .overlay(alignment: .leading) {
+                            if showSpineEffect {
+                                LinearGradient(
+                                    colors: [
+                                        Color.black.opacity(0.20),
+                                        Color.white.opacity(0.14),
+                                        Color.clear
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: 8)
                             }
                         }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    )
-            }
-
-            if showSpineEffect {
-                HStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [
-                            Color.black.opacity(0.24),
-                            Color.white.opacity(0.16),
-                            Color.clear
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: 9)
-                    Spacer(minLength: 0)
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                        )
+                        .shadow(color: Color.black.opacity(0.14), radius: 6, x: 0, y: 3)
+                } else {
+                    LinearGradient(colors: placeholderPalette, startPoint: .topLeading, endPoint: .bottomTrailing)
+                        .overlay(
+                            VStack(alignment: .leading, spacing: 5) {
+                                Spacer()
+                                Text(title)
+                                    .font(.system(.caption, design: .serif, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.95))
+                                    .lineLimit(3)
+                                if !author.isEmpty {
+                                    Text(author)
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.75))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5)
+                        )
+                        .shadow(color: Color.black.opacity(0.12), radius: 5, x: 0, y: 3)
                 }
             }
-        }
-        .aspectRatio(2.0 / 3.0, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
-        )
-        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 5)
-        .task(id: coverPath) {
-            guard let path = coverPath, !path.isEmpty else { return }
-            if let cached = appState.api.cachedCoverImage(for: path) {
-                loadedImage = cached
-                return
+            .task(id: coverPath) {
+                guard let path = coverPath, !path.isEmpty else { return }
+                if let cached = appState.api.cachedCoverImage(for: path) {
+                    loadedImage = cached
+                    return
+                }
+                let (img, _) = await appState.api.loadCoverImage(relativePath: path)
+                if let img {
+                    loadedImage = img
+                }
             }
-            let (img, _) = await appState.api.loadCoverImage(relativePath: path)
-            if let img {
-                loadedImage = img
+    }
+}
+
+// MARK: - Single-Line Format Badge Pill
+
+struct FormatBadgePill: View {
+    let text: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                Capsule().fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
+            )
+    }
+}
+
+// MARK: - Reading Status Micro Badge
+
+struct ReadStatusBadge: View {
+    let status: ReadStatusOption
+
+    var body: some View {
+        if status != .unread {
+            let color = FolioTheme.statusColor(for: status)
+            HStack(spacing: 3) {
+                Image(systemName: status.systemImage)
+                    .font(.system(size: 8.5, weight: .bold))
+                Text(status.title)
+                    .font(.system(size: 9, weight: .bold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(Capsule().fill(color.opacity(0.14)))
         }
     }
 }
@@ -316,7 +393,7 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Flow Layout for Tag Chips
+// MARK: - Flow Layout for Tag & Format Chips
 
 struct FlowLayout: Layout {
     var spacing: CGFloat = 8
@@ -391,6 +468,7 @@ enum AppTab: Int, CaseIterable, Identifiable {
 struct FloatingGlassTabBar: View {
     @Binding var selection: AppTab
     var downloadsCount: Int
+    var onReselect: (AppTab) -> Void
     @Namespace private var tabNamespace
     @Environment(\.colorScheme) private var colorScheme
 
@@ -399,9 +477,11 @@ struct FloatingGlassTabBar: View {
             ForEach(AppTab.allCases) { tab in
                 let isSelected = selection == tab
                 Button {
-                    if selection != tab {
-                        FolioHaptics.light()
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                    FolioHaptics.light()
+                    if selection == tab {
+                        onReselect(tab)
+                    } else {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
                             selection = tab
                         }
                     }
@@ -430,10 +510,10 @@ struct FloatingGlassTabBar: View {
                     .background {
                         if isSelected {
                             Capsule(style: .continuous)
-                                .fill(FolioTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.14))
+                                .fill(FolioTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.13))
                                 .overlay(
                                     Capsule(style: .continuous)
-                                        .strokeBorder(FolioTheme.accent.opacity(0.28), lineWidth: 0.8)
+                                        .strokeBorder(FolioTheme.accent.opacity(0.24), lineWidth: 0.7)
                                 )
                                 .matchedGeometryEffect(id: "ACTIVE_TAB_GLASS", in: tabNamespace)
                         }
@@ -445,18 +525,19 @@ struct FloatingGlassTabBar: View {
         .padding(6)
         .background {
             Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
+                .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.76))
+                .background(
                     Capsule(style: .continuous)
-                        .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.55))
+                        .fill(.ultraThinMaterial)
                 )
+                .clipShape(Capsule(style: .continuous))
                 .overlay(
                     Capsule(style: .continuous)
-                        .strokeBorder(FolioTheme.borderGradient(for: colorScheme), lineWidth: 1.0)
+                        .strokeBorder(FolioTheme.borderGradient(for: colorScheme), lineWidth: 0.8)
                 )
                 .shadow(
-                    color: Color.black.opacity(colorScheme == .dark ? 0.48 : 0.14),
-                    radius: 22, x: 0, y: 10
+                    color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.09),
+                    radius: 16, x: 0, y: 6
                 )
         }
         .padding(.horizontal, 20)
