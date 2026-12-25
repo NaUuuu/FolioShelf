@@ -7,6 +7,8 @@ struct DiscoverView: View {
     @EnvironmentObject private var routeManager: NetworkRouteManager
     @Environment(\.colorScheme) private var colorScheme
 
+    @AppStorage("folioshelf.discover.count") private var discoverCount: Int = 12
+
     @State private var discoverBooks: [BookSummary] = []
     @State private var recentBooks: [BookSummary] = []
     @State private var hotBooks: [BookSummary] = []
@@ -17,7 +19,12 @@ struct DiscoverView: View {
 
     @State private var isLoading: Bool = false
     @State private var isShuffling: Bool = false
+    @State private var showDiscoverCountSheet: Bool = false
     @State private var errorMessage: String?
+
+    private var effectiveDiscoverCount: Int {
+        max(1, min(60, discoverCount))
+    }
 
     var body: some View {
         ScrollViewReader { scrollProxy in
@@ -105,6 +112,20 @@ struct DiscoverView: View {
                 }
                 Task { await loadAll(forceRefresh: true) }
             }
+            .onChange(of: discoverCount) { _, _ in
+                Task { await shuffleDiscover() }
+            }
+            .sheet(isPresented: $showDiscoverCountSheet) {
+                CountPickerSheet(
+                    title: "灵感漫游数量",
+                    subtitle: "设置每次「灵感漫游」随机挑选的书籍数量",
+                    unit: "本",
+                    range: 1...60,
+                    presets: [6, 12, 20, 30, 40, 60],
+                    count: $discoverCount
+                )
+                .presentationDetents([.height(340)])
+            }
             .task(id: appState.libraryRefreshToken) {
                 await loadAll(forceRefresh: false)
             }
@@ -151,16 +172,57 @@ struct DiscoverView: View {
 
     private var discoverHeroSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ShelfSectionHeader(
-                title: "灵感漫游",
-                subtitle: "为你随机挑选未读好书与系列下一卷",
-                trailingLabel: isShuffling ? "刷新中" : "换一批",
-                trailingIcon: "shuffle",
-                onTrailingTap: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("灵感漫游")
+                        .font(.system(.title3, design: .serif, weight: .bold))
+                        .foregroundStyle(.primary)
+                    Text("每次随机精选 \(effectiveDiscoverCount) 本未读好书与系列下一卷")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button {
+                    FolioHaptics.light()
+                    showDiscoverCountSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("\(effectiveDiscoverCount)本")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .liquidGlassCapsule()
+                }
+                .buttonStyle(.plain)
+
+                Button {
                     FolioHaptics.medium()
                     Task { await shuffleDiscover() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "shuffle")
+                            .font(.caption.weight(.semibold))
+                        Text(isShuffling ? "刷新中" : "换一批")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(FolioTheme.accent)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .liquidGlassCapsule()
                 }
-            )
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 14) {
@@ -361,7 +423,7 @@ struct DiscoverView: View {
         errorMessage = nil
         defer { isLoading = false }
 
-        async let discTask = try? appState.api.fetchBooks(page: 1, perPage: 12, filter: "discover", forceRefresh: forceRefresh)
+        async let discTask = try? appState.api.fetchBooks(page: 1, perPage: effectiveDiscoverCount, filter: "discover", forceRefresh: forceRefresh)
         async let recentTask = try? appState.api.fetchBooks(page: 1, perPage: 15, sort: .newest, forceRefresh: forceRefresh)
         async let hotTask = try? appState.api.fetchBooks(page: 1, perPage: 15, filter: "hot", forceRefresh: forceRefresh)
         async let ratedTask = try? appState.api.fetchBooks(page: 1, perPage: 15, sort: .ratingDesc, forceRefresh: forceRefresh)
@@ -391,7 +453,7 @@ struct DiscoverView: View {
         guard !isShuffling else { return }
         isShuffling = true
         defer { isShuffling = false }
-        if let resp = try? await appState.api.fetchBooks(page: 1, perPage: 12, filter: "discover", forceRefresh: true) {
+        if let resp = try? await appState.api.fetchBooks(page: 1, perPage: effectiveDiscoverCount, filter: "discover", forceRefresh: true) {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
                 discoverBooks = resp.items
             }

@@ -17,6 +17,9 @@ struct SettingsView: View {
     @State private var statusIsError: Bool = false
     @State private var showCacheCleared: Bool = false
 
+    @AppStorage("folioshelf.discover.count") private var discoverCount: Int = 12
+    @AppStorage("folioshelf.category.randomPickCount") private var categoryRandomPickCount: Int = 5
+
     private var appVersionText: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
@@ -131,6 +134,21 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(isSaving)
+                }
+
+                Section("随机浏览设置") {
+                    Stepper(
+                        "灵感漫游每次推荐 \(discoverCount) 本",
+                        value: $discoverCount,
+                        in: 1...60,
+                        step: 1
+                    )
+                    Stepper(
+                        "分类每次随机抽取 \(categoryRandomPickCount) 项",
+                        value: $categoryRandomPickCount,
+                        in: 1...50,
+                        step: 1
+                    )
                 }
 
                 Section("下载历史与缓存") {
