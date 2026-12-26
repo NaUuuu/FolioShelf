@@ -145,6 +145,7 @@ final class CalibreAPIClient {
     private let coverDiskCacheURL: URL
     private let authLock = NSLock()
     private var authenticatedOrigin: String?
+    private var inFlightAuthTask: Task<Void, Error>?
     private var credentialsProvider: () -> (username: String, password: String)
 
     // Lightweight TTL JSON response cache so navigating between tabs and screens feels instantaneous
@@ -372,14 +373,33 @@ final class CalibreAPIClient {
     private func ensureAuthenticated(for baseURL: URL) async throws {
         let origin = originKey(for: baseURL)
         if getAuthenticatedOrigin() == origin { return }
-        let creds = credentialsProvider()
-        if !creds.username.isEmpty {
-            _ = try await login(username: creds.username, password: creds.password, baseURL: baseURL)
-        } else {
-            // Try anonymous access
-            _ = try? await fetchMeDirect(baseURL: baseURL)
-            setAuthenticatedOrigin(origin)
+
+        // Coalesce concurrent authentication calls into a single login request
+        // so parallel API/cover fetches never trip Calibre-Web-NextGen's 3/min login rate limit.
+        authLock.lock()
+        if let existing = inFlightAuthTask {
+            authLock.unlock()
+            try await existing.value
+            return
         }
+        let task = Task<Void, Error> { [self] in
+            defer {
+                self.authLock.lock()
+                self.inFlightAuthTask = nil
+                self.authLock.unlock()
+            }
+            if self.getAuthenticatedOrigin() == origin { return }
+            let creds = self.credentialsProvider()
+            if !creds.username.isEmpty {
+                _ = try await self.login(username: creds.username, password: creds.password, baseURL: baseURL)
+            } else {
+                _ = try? await self.fetchMeDirect(baseURL: baseURL)
+                self.setAuthenticatedOrigin(origin)
+            }
+        }
+        inFlightAuthTask = task
+        authLock.unlock()
+        try await task.value
     }
 
     func logout() async {
@@ -452,11 +472,19 @@ final class CalibreAPIClient {
             return (data, http, baseURL)
         } catch let error as APIError {
             throw error
+        } catch is CancellationError {
+            // Never treat SwiftUI Task cancellation (e.g. scrolling covers off-screen) as a network failure!
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
-            // If we were on LAN and hit a transport failure, attempt seamless WAN failover
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            // If we were on LAN and hit a genuine transport error (not cancellation), re-verify LAN before failing over to WAN.
             let wasLAN = await routeManager.activeRoute.isLAN
             if allowFailover && wasLAN {
-                let nextRoute = await routeManager.failoverToWANIfAvailable()
+                let nextRoute = await routeManager.verifyLANOrFailover()
                 if nextRoute.isConnected {
                     return try await performRawRequest(
                         path: path, method: method, queryItems: queryItems,
@@ -691,7 +719,8 @@ final class CalibreAPIClient {
         }
 
         do {
-            let (data, _, _) = try await performRawRequest(path: relativePath)
+            // Cover image fetches must never tear down or failover the active network route.
+            let (data, _, _) = try await performRawRequest(path: relativePath, allowFailover: false)
             if let img = UIImage(data: data) {
                 imageMemoryCache.setObject(img, forKey: relativePath as NSString)
                 try? data.write(to: diskFile, options: .atomic)

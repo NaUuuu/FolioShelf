@@ -93,6 +93,7 @@ struct RootContainerView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                appState.routeManager.refreshOnForegroundIfNeeded()
                 appState.scanDocumentsInbox()
                 appState.presentPendingImportIfReady()
             }
