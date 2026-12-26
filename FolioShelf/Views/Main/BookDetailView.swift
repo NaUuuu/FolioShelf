@@ -30,6 +30,10 @@ struct BookDetailView: View {
     @State private var shareItemURL: URL?
     @State private var showShareSheet: Bool = false
 
+    // Edit Metadata & Add/Replace Format sheets
+    @State private var showMetadataEditor: Bool = false
+    @State private var showAddFormatSheet: Bool = false
+
     var body: some View {
         ZStack(alignment: .top) {
             FolioTheme.canvasBackground(for: colorScheme)
@@ -137,11 +141,51 @@ struct BookDetailView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbar {
+            if detail != nil {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        FolioHaptics.light()
+                        showAddFormatSheet = true
+                    } label: {
+                        Image(systemName: "doc.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .accessibilityLabel("添加或替换格式")
+
+                    Button {
+                        FolioHaptics.light()
+                        showMetadataEditor = true
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .accessibilityLabel("编辑元数据")
+                }
+            }
+        }
         .sheet(isPresented: $showShareSheet) {
             if let url = shareItemURL {
                 ShareSheet(activityItems: [url])
                     .presentationDetents([.medium, .large])
             }
+        }
+        .sheet(isPresented: $showMetadataEditor) {
+            BookMetadataEditorView(bookId: bookId) {
+                Task { await loadDetail(forceRefresh: true) }
+            }
+            .environmentObject(appState)
+        }
+        .sheet(isPresented: $showAddFormatSheet) {
+            if let detail {
+                ImportBookSheet(preselectedBook: detail) {
+                    Task { await loadDetail(forceRefresh: true) }
+                }
+                .environmentObject(appState)
+            }
+        }
+        .onChange(of: appState.bookMutationVersion) { _, _ in
+            Task { await loadDetail(forceRefresh: true) }
         }
         .task(id: bookId) {
             await loadDetail(forceRefresh: false)

@@ -10,7 +10,13 @@ final class AppState: ObservableObject {
     @Published var authErrorMessage: String?
     @Published var showSettingsSheet: Bool = false
     @Published var libraryRefreshToken: UUID = UUID()
+    @Published var bookMutationVersion: Int = 0
     @Published var readStatusOverrides: [Int: ReadStatusOption] = [:]
+
+    // Global import/share-in staging state
+    @Published var pendingImportFiles: [IncomingBookFile] = []
+    @Published var importTargetBook: BookDetail? = nil
+    @Published var showImportSheet: Bool = false
 
     let routeManager: NetworkRouteManager
     let api: CalibreAPIClient
@@ -138,6 +144,71 @@ final class AppState: ObservableObject {
                 libraryRefreshToken = UUID()
             }
         }
+    }
+
+    func notifyCatalogMutated() {
+        api.clearResponseCache()
+        bookMutationVersion += 1
+        libraryRefreshToken = UUID()
+    }
+
+    func openImportSheet(targetBook: BookDetail? = nil) {
+        importTargetBook = targetBook
+        showImportSheet = true
+    }
+
+    /// Stages a file URL received from iOS Files / iCloud Drive / "Share / Open In" from another app.
+    @discardableResult
+    func stageIncomingFile(from url: URL) -> IncomingBookFile? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let inboxDir = caches
+            .appendingPathComponent("IncomingImports", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+
+        let originalName = url.lastPathComponent.isEmpty ? "ebook" : url.lastPathComponent
+        let stagedURL = inboxDir.appendingPathComponent(originalName)
+
+        do {
+            if FileManager.default.fileExists(atPath: stagedURL.path) {
+                try FileManager.default.removeItem(at: stagedURL)
+            }
+            try FileManager.default.copyItem(at: url, to: stagedURL)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
+            let size = (attrs?[.size] as? Int64) ?? 0
+            return IncomingBookFile(
+                id: UUID(),
+                url: stagedURL,
+                fileName: originalName,
+                fileExtension: stagedURL.pathExtension.lowercased(),
+                fileSize: size
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    func handleExternalOpenURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        guard let staged = stageIncomingFile(from: url) else { return }
+        if !pendingImportFiles.contains(where: { $0.fileName == staged.fileName && $0.fileSize == staged.fileSize }) {
+            pendingImportFiles.append(staged)
+        }
+        importTargetBook = nil
+        showImportSheet = true
+    }
+
+    func clearStagedImportFiles() {
+        for file in pendingImportFiles {
+            try? FileManager.default.removeItem(at: file.url.deletingLastPathComponent())
+        }
+        pendingImportFiles.removeAll()
+        importTargetBook = nil
     }
 
     func signOut() async {

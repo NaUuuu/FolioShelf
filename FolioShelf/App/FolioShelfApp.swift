@@ -62,6 +62,13 @@ struct RootContainerView: View {
                 .environmentObject(appState.routeManager)
                 .environmentObject(appState.downloadStore)
         }
+        .sheet(isPresented: $appState.showImportSheet) {
+            ImportBookSheet(preselectedBook: appState.importTargetBook)
+                .environmentObject(appState)
+        }
+        .onOpenURL { url in
+            appState.handleExternalOpenURL(url)
+        }
         .onChange(of: appState.isAuthenticated) { _, authed in
             if authed {
                 allowOfflineMode = false

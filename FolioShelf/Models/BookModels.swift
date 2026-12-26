@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - Auth & Server Info
 
@@ -741,6 +742,160 @@ enum IndexSectionClassifier {
         case 0x3089...0x308D: return "ら"
         default: return "わ"
         }
+    }
+}
+
+// MARK: - Upload, Format Management & Editable Metadata Models
+
+struct UploadFileError: Decodable, Identifiable {
+    var id: String { "\(filename):\(error)" }
+    let filename: String
+    let error: String
+}
+
+struct UploadBooksResponse: Decodable {
+    let queued: [String]
+    let errors: [UploadFileError]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        queued = try c.decodeIfPresent([String].self, forKey: .queued) ?? []
+        errors = try c.decodeIfPresent([UploadFileError].self, forKey: .errors) ?? []
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case queued, errors
+    }
+}
+
+struct AddFormatResponse: Decodable {
+    let queued: String
+}
+
+struct CoverUpdateResponse: Decodable {
+    let ok: Bool?
+    let coverUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case coverUrl = "cover_url"
+    }
+}
+
+struct TypeaheadResponse: Decodable {
+    let field: String?
+    let suggestions: [String]
+}
+
+struct EditableIdentifier: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var type: String
+    var val: String
+
+    enum CodingKeys: String, CodingKey {
+        case type, val
+    }
+
+    init(id: UUID = UUID(), type: String, val: String) {
+        self.id = id
+        self.type = type
+        self.val = val
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = UUID()
+        self.type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
+        self.val = try c.decodeIfPresent(String.self, forKey: .val) ?? ""
+    }
+}
+
+struct EditableMetadata: Decodable {
+    let id: Int
+    let title: String
+    let authors: String
+    let series: String
+    let seriesIndex: Double?
+    let tags: String
+    let publishers: String
+    let languages: String
+    let comments: String
+    let rating: Double
+    let pubdate: String
+    let identifiers: [EditableIdentifier]
+    let errors: [String: String]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, authors, series, tags, publishers, languages, comments, rating, pubdate, identifiers, errors
+        case seriesIndex = "series_index"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        authors = try c.decodeIfPresent(String.self, forKey: .authors) ?? ""
+        series = try c.decodeIfPresent(String.self, forKey: .series) ?? ""
+        seriesIndex = try c.decodeIfPresent(Double.self, forKey: .seriesIndex)
+        tags = try c.decodeIfPresent(String.self, forKey: .tags) ?? ""
+        publishers = try c.decodeIfPresent(String.self, forKey: .publishers) ?? ""
+        languages = try c.decodeIfPresent(String.self, forKey: .languages) ?? ""
+        comments = try c.decodeIfPresent(String.self, forKey: .comments) ?? ""
+        rating = try c.decodeIfPresent(Double.self, forKey: .rating) ?? 0
+        pubdate = try c.decodeIfPresent(String.self, forKey: .pubdate) ?? ""
+        identifiers = try c.decodeIfPresent([EditableIdentifier].self, forKey: .identifiers) ?? []
+        errors = try c.decodeIfPresent([String: String].self, forKey: .errors)
+    }
+}
+
+struct MetadataUpdatePayload: Encodable {
+    var title: String
+    var authors: String
+    var series: String
+    var seriesIndex: String
+    var tags: String
+    var publishers: String
+    var languages: String
+    var comments: String
+    var rating: Double
+    var pubdate: String
+    var identifiers: [EditableIdentifier]
+
+    enum CodingKeys: String, CodingKey {
+        case title, authors, series, tags, publishers, languages, comments, rating, pubdate, identifiers
+        case seriesIndex = "series_index"
+    }
+}
+
+struct IncomingBookFile: Identifiable, Equatable {
+    let id: UUID
+    let url: URL
+    let fileName: String
+    let fileExtension: String
+    let fileSize: Int64
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    var formatBadge: String {
+        fileExtension.isEmpty ? "FILE" : fileExtension.uppercased()
+    }
+}
+
+enum EbookUTTypes {
+    static var allowedImportTypes: [UTType] {
+        var types: [UTType] = [.epub, .pdf, .plainText, .rtf]
+        let extraExtensions = ["mobi", "azw", "azw3", "fb2", "cbz", "cbr", "docx", "djvu", "kfx", "kepub", "txt"]
+        for ext in extraExtensions {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        // Fallback .data / .item ensures iOS Files & iCloud Drive never gray out custom ebook extensions
+        types.append(.data)
+        types.append(.item)
+        return types
     }
 }
 

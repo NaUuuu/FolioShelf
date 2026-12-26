@@ -31,6 +31,51 @@ private struct APIErrorEnvelope: Decodable {
     let error: Inner?
 }
 
+final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate {
+    private let onProgress: @MainActor (Double) -> Void
+    private var receivedData = Data()
+    private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+
+    init(onProgress: @escaping @MainActor (Double) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func start(request: URLRequest, bodyFileURL: URL, session: URLSession) async throws -> (Data, URLResponse) {
+        try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+            let task = session.uploadTask(with: request, fromFile: bodyFileURL)
+            task.resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        if totalBytesExpectedToSend > 0 {
+            let progress = min(1.0, max(0.0, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
+            let callback = onProgress
+            Task { @MainActor in
+                callback(progress)
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        receivedData.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            continuation?.resume(throwing: error)
+        } else if let response = task.response {
+            continuation?.resume(returning: (receivedData, response))
+        } else {
+            continuation?.resume(throwing: APIError.networkError("上传响应为空"))
+        }
+        continuation = nil
+    }
+}
+
 final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate {
     private let onProgress: @MainActor (Double) -> Void
     private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
@@ -671,6 +716,227 @@ final class CalibreAPIClient {
             hash = hash &* 1099511628211
         }
         return coverDiskCacheURL.appendingPathComponent(String(hash, radix: 16) + ".img")
+    }
+
+    // MARK: - Book Upload, Format Replacement & Metadata Editing
+
+    func uploadNewBooks(
+        fileURLs: [URL],
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> UploadBooksResponse {
+        let items = fileURLs.map { (fieldName: "file", fileURL: $0, fileName: $0.lastPathComponent, mimeType: Self.mimeType(for: $0.pathExtension)) }
+        let (data, _) = try await performMultipartUpload(path: "/api/v1/upload", files: items, onProgress: onProgress)
+        clearResponseCache()
+        return try JSONDecoder().decode(UploadBooksResponse.self, from: data)
+    }
+
+    func uploadFormatToBook(
+        bookId: Int,
+        fileURL: URL,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> AddFormatResponse {
+        let item = (fieldName: "file", fileURL: fileURL, fileName: fileURL.lastPathComponent, mimeType: Self.mimeType(for: fileURL.pathExtension))
+        let (data, _) = try await performMultipartUpload(path: "/api/v1/books/\(bookId)/formats", files: [item], onProgress: onProgress)
+        invalidateBookCaches(bookId: bookId)
+        return try JSONDecoder().decode(AddFormatResponse.self, from: data)
+    }
+
+    func deleteBookFormat(bookId: Int, format: String) async throws {
+        let fmt = format.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        _ = try await performRawRequest(
+            path: "/api/v1/books/\(bookId)/formats/\(fmt)/delete",
+            method: "POST",
+            jsonBody: Data("{}".utf8)
+        )
+        invalidateBookCaches(bookId: bookId)
+    }
+
+    func fetchEditableMetadata(bookId: Int) async throws -> EditableMetadata {
+        try await requestJSON(path: "/api/v1/books/\(bookId)/metadata", cacheTTL: nil, forceRefresh: true)
+    }
+
+    func updateBookMetadata(bookId: Int, payload: MetadataUpdatePayload) async throws -> EditableMetadata {
+        let body = try JSONEncoder().encode(payload)
+        let updated: EditableMetadata = try await requestJSON(
+            path: "/api/v1/books/\(bookId)/metadata",
+            method: "POST",
+            jsonBody: body,
+            cacheTTL: nil,
+            forceRefresh: true
+        )
+        clearResponseCache()
+        return updated
+    }
+
+    func fetchMetadataTypeahead(field: String, query: String) async -> [String] {
+        let items = [URLQueryItem(name: "q", value: query)]
+        guard let resp: TypeaheadResponse = try? await requestJSON(
+            path: "/api/v1/metadata/typeahead/\(field)",
+            queryItems: items,
+            cacheTTL: 60,
+            forceRefresh: false
+        ) else {
+            return []
+        }
+        return resp.suggestions
+    }
+
+    func uploadBookCover(
+        bookId: Int,
+        imageData: Data,
+        fileName: String = "cover.jpg",
+        onProgress: @escaping @MainActor (Double) -> Void = { _ in }
+    ) async throws -> CoverUpdateResponse {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("folioshelf_cover_\(UUID().uuidString).jpg")
+        try imageData.write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let item = (fieldName: "file", fileURL: tempURL, fileName: fileName, mimeType: "image/jpeg")
+        let (data, _) = try await performMultipartUpload(path: "/api/v1/books/\(bookId)/cover", files: [item], onProgress: onProgress)
+        invalidateBookCaches(bookId: bookId)
+        return try JSONDecoder().decode(CoverUpdateResponse.self, from: data)
+    }
+
+    func updateBookCoverFromURL(bookId: Int, imageURL: String) async throws -> CoverUpdateResponse {
+        struct CoverURLBody: Encodable { let url: String }
+        let body = try JSONEncoder().encode(CoverURLBody(url: imageURL))
+        let resp: CoverUpdateResponse = try await requestJSON(
+            path: "/api/v1/books/\(bookId)/cover",
+            method: "POST",
+            jsonBody: body,
+            cacheTTL: nil,
+            forceRefresh: true
+        )
+        invalidateBookCaches(bookId: bookId)
+        return resp
+    }
+
+    /// Polls the newest books list until a newly uploaded book finishes server ingest.
+    func waitForNewlyIngestedBook(previousTopBookId: Int?, maxAttempts: Int = 12) async -> BookSummary? {
+        for _ in 0..<maxAttempts {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if Task.isCancelled { return nil }
+            if let resp = try? await fetchBooks(page: 1, perPage: 6, sort: .newest, forceRefresh: true) {
+                if let prev = previousTopBookId {
+                    if let newer = resp.items.first(where: { $0.id > prev }) {
+                        return newer
+                    }
+                } else if let first = resp.items.first {
+                    return first
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Polls a book's detail endpoint until an added format appears in its formats list.
+    func waitForFormatIngested(bookId: Int, expectedFormat: String, maxAttempts: Int = 12) async -> BookDetail? {
+        let target = expectedFormat.uppercased()
+        for _ in 0..<maxAttempts {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if Task.isCancelled { return nil }
+            if let detail = try? await fetchBookDetail(id: bookId, forceRefresh: true) {
+                if detail.formats.contains(where: { $0.format.uppercased() == target }) {
+                    return detail
+                }
+            }
+        }
+        return try? await fetchBookDetail(id: bookId, forceRefresh: true)
+    }
+
+    private func performMultipartUpload(
+        path: String,
+        files: [(fieldName: String, fileURL: URL, fileName: String, mimeType: String)],
+        allowRetryAuth: Bool = true,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> (Data, HTTPURLResponse) {
+        let baseURL = try await currentBaseURL()
+        try await ensureAuthenticated(for: baseURL)
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        let bodyFileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("folioshelf_multipart_\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: bodyFileURL) }
+
+        FileManager.default.createFile(atPath: bodyFileURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: bodyFileURL)
+        defer { try? handle.close() }
+
+        for item in files {
+            let safeName = item.fileName.replacingOccurrences(of: "\"", with: "_")
+            var header = "--\(boundary)\r\n"
+            header += "Content-Disposition: form-data; name=\"\(item.fieldName)\"; filename=\"\(safeName)\"\r\n"
+            header += "Content-Type: \(item.mimeType)\r\n\r\n"
+            if let headerData = header.data(using: .utf8) {
+                handle.write(headerData)
+            }
+            // Stream file in chunks so large PDFs/EPUBs never spike memory
+            let readHandle = try FileHandle(forReadingFrom: item.fileURL)
+            defer { try? readHandle.close() }
+            while true {
+                let chunk = readHandle.readData(ofLength: 256 * 1024)
+                if chunk.isEmpty { break }
+                handle.write(chunk)
+            }
+            if let crlf = "\r\n".data(using: .utf8) {
+                handle.write(crlf)
+            }
+        }
+        if let closing = "--\(boundary)--\r\n".data(using: .utf8) {
+            handle.write(closing)
+        }
+        try? handle.synchronize()
+
+        let url = try buildURL(baseURL: baseURL, path: path)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+        if let csrf = await fetchCSRFToken(baseURL: baseURL) {
+            req.setValue(csrf, forHTTPHeaderField: "X-CSRFToken")
+        }
+
+        let delegate = UploadProgressDelegate(onProgress: onProgress)
+        let cfg = URLSessionConfiguration.default
+        cfg.httpCookieStorage = cookieStorage
+        cfg.httpShouldSetCookies = true
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 600
+        let uploadSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { uploadSession.finishTasksAndInvalidate() }
+
+        let (data, response) = try await delegate.start(request: req, bodyFileURL: bodyFileURL, session: uploadSession)
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("无效的上传响应")
+        }
+        if http.statusCode == 401 && allowRetryAuth {
+            setAuthenticatedOrigin(nil)
+            let creds = credentialsProvider()
+            if !creds.username.isEmpty {
+                _ = try await login(username: creds.username, password: creds.password, baseURL: baseURL)
+                return try await performMultipartUpload(path: path, files: files, allowRetryAuth: false, onProgress: onProgress)
+            }
+            throw APIError.unauthorized(parseErrorMessage(from: data) ?? "登录已失效")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw APIError.httpStatus(http.statusCode, parseErrorMessage(from: data) ?? "上传失败 (\(http.statusCode))")
+        }
+        return (data, http)
+    }
+
+    private static func mimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "epub", "kepub": return "application/epub+zip"
+        case "pdf": return "application/pdf"
+        case "txt": return "text/plain"
+        case "mobi", "azw", "azw3": return "application/x-mobipocket-ebook"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "webp": return "image/webp"
+        default: return "application/octet-stream"
+        }
     }
 
     // MARK: - Book File Download with Live Progress

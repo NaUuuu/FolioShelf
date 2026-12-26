@@ -164,6 +164,18 @@ struct LibraryView: View {
             }
             Button {
                 FolioHaptics.light()
+                appState.openImportSheet()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(FolioTheme.accent)
+                    .frame(width: 36, height: 36)
+                    .liquidGlassCapsule()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("新增书籍")
+            Button {
+                FolioHaptics.light()
                 appState.showSettingsSheet = true
             } label: {
                 Image(systemName: "gearshape.fill")
