@@ -169,7 +169,7 @@ struct DiscoverView: View {
 
             Button {
                 FolioHaptics.light()
-                appState.showSettingsSheet = true
+                appState.openSettings()
             } label: {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 16, weight: .medium))
@@ -416,7 +416,7 @@ struct DiscoverView: View {
                 .liquidGlassCapsule(isSelected: true)
 
                 Button("服务器设置") {
-                    appState.showSettingsSheet = true
+                    appState.openSettings()
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)

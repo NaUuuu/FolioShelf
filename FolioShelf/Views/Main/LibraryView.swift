@@ -176,7 +176,7 @@ struct LibraryView: View {
             .accessibilityLabel("新增书籍")
             Button {
                 FolioHaptics.light()
-                appState.showSettingsSheet = true
+                appState.openSettings()
             } label: {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 16, weight: .medium))

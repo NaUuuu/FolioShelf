@@ -142,6 +142,11 @@ struct ImportBookSheet: View {
             .onAppear {
                 bootstrapInitialState()
             }
+            .onDisappear {
+                if preselectedBook == nil && appState.activeModalSheet == nil {
+                    appState.clearStagedImportFiles()
+                }
+            }
             .onChange(of: appState.pendingImportFiles) { _, newFiles in
                 if !newFiles.isEmpty {
                     for f in newFiles where !stagedFiles.contains(where: { $0.id == f.id }) {

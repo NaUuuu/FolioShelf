@@ -1,14 +1,23 @@
 import Foundation
 import SwiftUI
 
+enum ActiveModalSheet: String, Identifiable {
+    case settings
+    case importBook
+
+    var id: String { rawValue }
+}
+
 @MainActor
 final class AppState: ObservableObject {
+    static weak var shared: AppState?
+
     @Published var config: ServerConfig
     @Published var currentUser: UserInfo?
     @Published var isAuthenticated: Bool = false
     @Published var isBootstrapping: Bool = true
     @Published var authErrorMessage: String?
-    @Published var showSettingsSheet: Bool = false
+    @Published var activeModalSheet: ActiveModalSheet?
     @Published var libraryRefreshToken: UUID = UUID()
     @Published var bookMutationVersion: Int = 0
     @Published var readStatusOverrides: [Int: ReadStatusOption] = [:]
@@ -16,7 +25,8 @@ final class AppState: ObservableObject {
     // Global import/share-in staging state
     @Published var pendingImportFiles: [IncomingBookFile] = []
     @Published var importTargetBook: BookDetail? = nil
-    @Published var showImportSheet: Bool = false
+    private var hasPendingExternalImportPrompt: Bool = false
+    private var recentlyHandledExternalURLs: [String: Date] = [:]
 
     let routeManager: NetworkRouteManager
     let api: CalibreAPIClient
@@ -43,6 +53,8 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.api.invalidateAuthState()
         }
+
+        AppState.shared = self
     }
 
     var libraryDisplayName: String {
@@ -55,7 +67,11 @@ final class AppState: ObservableObject {
     func bootstrap() async {
         isBootstrapping = true
         authErrorMessage = nil
-        defer { isBootstrapping = false }
+        defer {
+            isBootstrapping = false
+            scanDocumentsInbox()
+            presentPendingImportIfReady()
+        }
 
         guard config.hasAnyServerURL else {
             isAuthenticated = false
@@ -113,6 +129,7 @@ final class AppState: ObservableObject {
             isAuthenticated = true
             authErrorMessage = nil
             libraryRefreshToken = UUID()
+            presentPendingImportIfReady()
             return nil
         } catch {
             isAuthenticated = false
@@ -152,14 +169,20 @@ final class AppState: ObservableObject {
         libraryRefreshToken = UUID()
     }
 
+    func openSettings() {
+        activeModalSheet = .settings
+    }
+
     func openImportSheet(targetBook: BookDetail? = nil) {
         importTargetBook = targetBook
-        showImportSheet = true
+        hasPendingExternalImportPrompt = false
+        activeModalSheet = .importBook
     }
 
     /// Stages a file URL received from iOS Files / iCloud Drive / "Share / Open In" from another app.
+    /// Uses NSFileCoordinator so iCloud & FileProvider files materialize safely before copying.
     @discardableResult
-    func stageIncomingFile(from url: URL) -> IncomingBookFile? {
+    nonisolated static func stageFileToCache(from url: URL) -> IncomingBookFile? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed { url.stopAccessingSecurityScopedResource() }
@@ -174,33 +197,139 @@ final class AppState: ObservableObject {
         let originalName = url.lastPathComponent.isEmpty ? "ebook" : url.lastPathComponent
         let stagedURL = inboxDir.appendingPathComponent(originalName)
 
-        do {
+        var copySucceeded = false
+        var coordError: NSError?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { readableURL in
             if FileManager.default.fileExists(atPath: stagedURL.path) {
-                try FileManager.default.removeItem(at: stagedURL)
+                try? FileManager.default.removeItem(at: stagedURL)
             }
-            try FileManager.default.copyItem(at: url, to: stagedURL)
-            let attrs = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
-            let size = (attrs?[.size] as? Int64) ?? 0
-            return IncomingBookFile(
-                id: UUID(),
-                url: stagedURL,
-                fileName: originalName,
-                fileExtension: stagedURL.pathExtension.lowercased(),
-                fileSize: size
-            )
-        } catch {
+            if (try? FileManager.default.copyItem(at: readableURL, to: stagedURL)) != nil {
+                copySucceeded = true
+            } else if let raw = try? Data(contentsOf: readableURL),
+                      (try? raw.write(to: stagedURL, options: .atomic)) != nil {
+                copySucceeded = true
+            }
+        }
+
+        // Fallback if NSFileCoordinator reported an error on a plain local Inbox file
+        if !copySucceeded {
+            if FileManager.default.fileExists(atPath: stagedURL.path) {
+                try? FileManager.default.removeItem(at: stagedURL)
+            }
+            if (try? FileManager.default.copyItem(at: url, to: stagedURL)) != nil {
+                copySucceeded = true
+            } else if let raw = try? Data(contentsOf: url),
+                      (try? raw.write(to: stagedURL, options: .atomic)) != nil {
+                copySucceeded = true
+            }
+        }
+
+        guard copySucceeded else {
+            try? FileManager.default.removeItem(at: inboxDir)
             return nil
+        }
+
+        // If iOS placed a copy in our Documents/Inbox, remove the Inbox copy now that it's safely staged
+        if url.path.contains("/Documents/Inbox/") {
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
+        let size = (attrs?[.size] as? Int64) ?? 0
+        return IncomingBookFile(
+            id: UUID(),
+            url: stagedURL,
+            fileName: originalName,
+            fileExtension: stagedURL.pathExtension.lowercased(),
+            fileSize: size
+        )
+    }
+
+    @discardableResult
+    func stageIncomingFile(from url: URL) -> IncomingBookFile? {
+        Self.stageFileToCache(from: url)
+    }
+
+    /// Receives a shared/opened file URL from another app via `.onOpenURL` or `UIApplicationDelegate`.
+    func handleExternalOpenURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        let key = url.standardizedFileURL.path
+        let now = Date()
+        recentlyHandledExternalURLs = recentlyHandledExternalURLs.filter { now.timeIntervalSince($0.value) < 4.0 }
+        if recentlyHandledExternalURLs[key] != nil {
+            return
+        }
+        recentlyHandledExternalURLs[key] = now
+
+        Task {
+            let staged = await Task.detached(priority: .userInitiated) {
+                AppState.stageFileToCache(from: url)
+            }.value
+
+            guard let staged else {
+                CopyFeedbackCenter.shared.showNotice("无法读取分享的文件：\(url.lastPathComponent)")
+                return
+            }
+
+            enqueueStagedExternalFile(staged)
         }
     }
 
-    func handleExternalOpenURL(_ url: URL) {
-        guard url.isFileURL else { return }
-        guard let staged = stageIncomingFile(from: url) else { return }
+    /// Scans `Documents/Inbox/` for any files copied in by iOS "Copy to FolioShelf / Open In".
+    func scanDocumentsInbox() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let inboxURL = docs.appendingPathComponent("Inbox", isDirectory: true)
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: inboxURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ), !contents.isEmpty else {
+            return
+        }
+
+        Task {
+            var newlyStaged: [IncomingBookFile] = []
+            for fileURL in contents {
+                if let staged = await Task.detached(priority: .userInitiated, operation: {
+                    AppState.stageFileToCache(from: fileURL)
+                }).value {
+                    newlyStaged.append(staged)
+                }
+            }
+            for item in newlyStaged {
+                enqueueStagedExternalFile(item)
+            }
+        }
+    }
+
+    private func enqueueStagedExternalFile(_ staged: IncomingBookFile) {
         if !pendingImportFiles.contains(where: { $0.fileName == staged.fileName && $0.fileSize == staged.fileSize }) {
             pendingImportFiles.append(staged)
         }
         importTargetBook = nil
-        showImportSheet = true
+        hasPendingExternalImportPrompt = true
+        presentPendingImportIfReady()
+    }
+
+    /// Presents the Import Book sheet once startup finishes and the window hierarchy is ready.
+    func presentPendingImportIfReady() {
+        guard hasPendingExternalImportPrompt, !pendingImportFiles.isEmpty else { return }
+        guard !isBootstrapping else { return }
+
+        if !isAuthenticated {
+            CopyFeedbackCenter.shared.showNotice("已接收 \(pendingImportFiles.count) 个文件，请先连接服务器")
+            return
+        }
+
+        hasPendingExternalImportPrompt = false
+        Task {
+            // Brief yield ensures UIKit's root window is fully attached on cold launch before presenting a sheet.
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            if activeModalSheet != .importBook {
+                activeModalSheet = .importBook
+            }
+        }
     }
 
     func clearStagedImportFiles() {
@@ -209,6 +338,7 @@ final class AppState: ObservableObject {
         }
         pendingImportFiles.removeAll()
         importTargetBook = nil
+        hasPendingExternalImportPrompt = false
     }
 
     func signOut() async {

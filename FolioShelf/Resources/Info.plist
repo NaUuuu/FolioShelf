@@ -42,6 +42,8 @@
 				<string>public.plain-text</string>
 				<string>public.rtf</string>
 				<string>org.openxmlformats.wordprocessingml.document</string>
+				<string>public.data</string>
+				<string>public.content</string>
 			</array>
 		</dict>
 	</array>
@@ -153,7 +155,7 @@
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
+	<false/>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -177,13 +177,16 @@ final class CopyFeedbackCenter: ObservableObject {
 
         let preview = trimmed.count > 26 ? String(trimmed.prefix(26)) + "…" : trimmed
         let text = label.map { "已复制\($0)：\(preview)" } ?? "已复制：\(preview)"
+        showNotice(text)
+    }
 
+    func showNotice(_ text: String) {
         hideTask?.cancel()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
             toastMessage = text
         }
         hideTask = Task {
-            try? await Task.sleep(nanoseconds: 1_700_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.22)) {
                 toastMessage = nil
