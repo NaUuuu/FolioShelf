@@ -434,6 +434,7 @@ struct CategoryBrowseView: View {
                 )
             }
         }
+        .copyableText(entity.name, label: kind.title)
     }
 
     // MARK: - Search & Random Pick Controls
@@ -632,6 +633,7 @@ struct CategoryBrowseView: View {
                     .padding(.horizontal, 20)
                     .padding(.trailing, shouldShowIndexBar ? 22 : 0)
                     .padding(.vertical, 3)
+                    .copyableText(picked.name, label: kind.title)
                     .plainFolioRow()
                 }
             } else if !randomPickedShelves.isEmpty {
@@ -756,6 +758,7 @@ struct CategoryBrowseView: View {
                         .padding(14)
                         .liquidGlassCard(cornerRadius: 16, padding: 0)
                     }
+                    .copyableText(shelf.name, label: "书架名")
                     .padding(.horizontal, 20)
                     .padding(.vertical, 4)
                     .plainFolioRow()
@@ -809,6 +812,7 @@ struct CategoryBrowseView: View {
                         .padding(14)
                         .liquidGlassCard(cornerRadius: 16, padding: 0)
                     }
+                    .copyableText(shelf.name, label: "智能书架")
                     .padding(.horizontal, 20)
                     .padding(.vertical, 4)
                     .plainFolioRow()

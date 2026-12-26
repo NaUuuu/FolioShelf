@@ -86,6 +86,7 @@ struct HeroDiscoverCard: View {
         .padding(15)
         .frame(height: 194)
         .liquidGlassCard(cornerRadius: 24, padding: 0)
+        .bookCopyContextMenu(book)
     }
 }
 
@@ -145,6 +146,7 @@ struct CompactBookCard: View {
         }
         .frame(width: coverWidth, alignment: .topLeading)
         .frame(maxWidth: coverWidth == nil ? .infinity : nil, alignment: .topLeading)
+        .bookCopyContextMenu(book)
     }
 }
 
@@ -206,6 +208,7 @@ struct BookListRow: View {
         }
         .padding(12)
         .liquidGlassCard(cornerRadius: 18, padding: 0)
+        .bookCopyContextMenu(book)
     }
 }
 

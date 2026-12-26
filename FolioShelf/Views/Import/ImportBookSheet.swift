@@ -209,6 +209,7 @@ struct ImportBookSheet: View {
                         }
                         .padding(10)
                         .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.08)))
+                        .copyableText(file.fileName, label: "文件名")
                     }
                 }
             }

@@ -252,6 +252,26 @@ struct DownloadsView: View {
         .liquidGlassCard(cornerRadius: 20, padding: 0)
         .contextMenu {
             Button {
+                CopyFeedbackCenter.shared.copy(record.title, label: "书名")
+            } label: {
+                Label("复制书名", systemImage: "book")
+            }
+
+            Button {
+                CopyFeedbackCenter.shared.copy(record.authors, label: "作者")
+            } label: {
+                Label("复制作者", systemImage: "person")
+            }
+
+            Button {
+                CopyFeedbackCenter.shared.copy(record.fileName, label: "文件名")
+            } label: {
+                Label("复制文件名", systemImage: "doc.on.doc")
+            }
+
+            Divider()
+
+            Button {
                 downloadStore.markShared(record)
                 shareURL = downloadStore.localFileURL(for: record)
                 showShareSheet = true

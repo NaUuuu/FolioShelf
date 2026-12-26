@@ -158,6 +158,136 @@ extension View {
     }
 }
 
+// MARK: - Global Clipboard Copy Center & Conflict-Free Long-Press Modifiers
+
+@MainActor
+final class CopyFeedbackCenter: ObservableObject {
+    static let shared = CopyFeedbackCenter()
+
+    @Published var toastMessage: String?
+    private var hideTask: Task<Void, Never>?
+
+    private init() {}
+
+    func copy(_ value: String, label: String? = nil) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        UIPasteboard.general.string = trimmed
+        FolioHaptics.success()
+
+        let preview = trimmed.count > 26 ? String(trimmed.prefix(26)) + "…" : trimmed
+        let text = label.map { "已复制\($0)：\(preview)" } ?? "已复制：\(preview)"
+
+        hideTask?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            toastMessage = text
+        }
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 1_700_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                toastMessage = nil
+            }
+        }
+    }
+}
+
+struct CopyToastOverlay: View {
+    @ObservedObject private var center = CopyFeedbackCenter.shared
+
+    var body: some View {
+        if let msg = center.toastMessage {
+            VStack {
+                HStack(spacing: 7) {
+                    Image(systemName: "doc.on.doc.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(FolioTheme.accent)
+                    Text(msg)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .liquidGlassCapsule()
+                .shadow(color: Color.black.opacity(0.14), radius: 12, x: 0, y: 4)
+                .padding(.top, 10)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .zIndex(999)
+        }
+    }
+}
+
+extension View {
+    /// Attaches a conflict-free native iOS long-press copy menu (works safely on Buttons, NavigationLinks, and ScrollViews).
+    func copyableText(_ value: String, label: String = "", extraActions: [(title: String, value: String, toastLabel: String)] = []) -> some View {
+        self.contextMenu {
+            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    CopyFeedbackCenter.shared.copy(value, label: label.isEmpty ? nil : label)
+                } label: {
+                    Label(label.isEmpty ? "复制" : "复制\(label)", systemImage: "doc.on.doc")
+                }
+            }
+            ForEach(Array(extraActions.enumerated()), id: \.offset) { _, action in
+                if !action.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        CopyFeedbackCenter.shared.copy(action.value, label: action.toastLabel)
+                    } label: {
+                        Label(action.title, systemImage: "doc.on.doc")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attaches a rich multi-field long-press copy menu for any book card.
+    func bookCopyContextMenu(_ book: BookSummary) -> some View {
+        self.contextMenu {
+            Button {
+                CopyFeedbackCenter.shared.copy(book.title, label: "书名")
+            } label: {
+                Label("复制书名", systemImage: "book")
+            }
+
+            if !book.authors.isEmpty {
+                Button {
+                    CopyFeedbackCenter.shared.copy(book.authorsDisplay, label: "作者")
+                } label: {
+                    Label("复制作者", systemImage: "person")
+                }
+            }
+
+            if let series = book.series, !series.isEmpty {
+                Button {
+                    CopyFeedbackCenter.shared.copy(series, label: "系列名")
+                } label: {
+                    Label("复制系列名", systemImage: "books.vertical")
+                }
+            }
+
+            if !book.tags.isEmpty {
+                Button {
+                    CopyFeedbackCenter.shared.copy(book.tags.joined(separator: ", "), label: "标签")
+                } label: {
+                    Label("复制全部标签", systemImage: "tag")
+                }
+            }
+
+            if !book.authors.isEmpty {
+                Button {
+                    CopyFeedbackCenter.shared.copy("\(book.title) - \(book.authorsDisplay)", label: "书名与作者")
+                } label: {
+                    Label("复制「书名 - 作者」", systemImage: "doc.on.doc")
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Haptic Helper
 
 enum FolioHaptics {

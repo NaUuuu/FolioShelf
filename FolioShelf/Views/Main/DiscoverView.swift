@@ -288,6 +288,7 @@ struct DiscoverView: View {
                             .liquidGlassCapsule()
                         }
                         .buttonStyle(.plain)
+                        .copyableText(shelf.name, label: "书架名")
                     }
 
                     ForEach(userShelves) { shelf in
@@ -319,6 +320,7 @@ struct DiscoverView: View {
                             .liquidGlassCapsule()
                         }
                         .buttonStyle(.plain)
+                        .copyableText(shelf.name, label: "书架名")
                     }
                 }
                 .padding(.horizontal, 20)

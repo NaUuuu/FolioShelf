@@ -47,6 +47,8 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
+                        .contentShape(Rectangle())
+                        .copyableText(activeURL.absoluteString, label: "服务器地址")
                     }
 
                     if let ms = routeManager.lastLatencyMs, routeManager.activeRoute.isConnected {
@@ -190,6 +192,8 @@ struct SettingsView: View {
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                    .contentShape(Rectangle())
+                    .copyableText(appVersionText, label: "版本号")
                 }
 
                 if appState.isAuthenticated {

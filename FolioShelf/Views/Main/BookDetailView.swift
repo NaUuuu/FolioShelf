@@ -238,6 +238,13 @@ struct BookDetailView: View {
                         .liquidGlassCapsule()
                     }
                     .buttonStyle(.plain)
+                    .copyableText(
+                        series.name,
+                        label: "系列名",
+                        extraActions: book.seriesIndexFormatted.map { idx in
+                            [(title: "复制系列与卷号", value: "\(series.name) \(idx)", toastLabel: "系列与卷号")]
+                        } ?? []
+                    )
                 }
 
                 Text(book.title)
@@ -245,6 +252,13 @@ struct BookDetailView: View {
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
+                    .copyableText(
+                        book.title,
+                        label: "书名",
+                        extraActions: book.authors.isEmpty ? [] : [
+                            (title: "复制「书名 - 作者」", value: "\(book.title) - \(book.authorsDisplay)", toastLabel: "书名与作者")
+                        ]
+                    )
 
                 // Clickable authors
                 FlowLayout(spacing: 8) {
@@ -264,6 +278,7 @@ struct BookDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .copyableText(author.name, label: "作者")
                     }
                 }
                 .padding(.horizontal, 24)
@@ -507,14 +522,30 @@ struct BookDetailView: View {
 
     private func synopsisSection(text: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("内容简介")
-                .font(.system(.headline, design: .serif, weight: .bold))
+            HStack {
+                Text("内容简介")
+                    .font(.system(.headline, design: .serif, weight: .bold))
+                Spacer()
+                Button {
+                    CopyFeedbackCenter.shared.copy(text, label: "全部简介")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制全部简介")
+            }
+            .contentShape(Rectangle())
+            .copyableText(text, label: "全部简介")
 
             Text(text)
                 .font(.subheadline)
                 .foregroundStyle(.primary.opacity(0.88))
                 .lineSpacing(5)
                 .lineLimit(isDescriptionExpanded ? nil : 5)
+                .textSelection(.enabled)
 
             if text.count > 140 {
                 Button {
@@ -536,9 +567,13 @@ struct BookDetailView: View {
 
     private func tagsSection(tags: [NamedEntity]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("标签")
-                .font(.system(.headline, design: .serif, weight: .bold))
-                .padding(.horizontal, 20)
+            HStack {
+                Text("标签")
+                    .font(.system(.headline, design: .serif, weight: .bold))
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .copyableText(tags.map(\.name).joined(separator: ", "), label: "全部标签")
 
             FlowLayout(spacing: 8) {
                 ForEach(tags) { tag in
@@ -560,6 +595,13 @@ struct BookDetailView: View {
                             .liquidGlassCapsule()
                     }
                     .buttonStyle(.plain)
+                    .copyableText(
+                        tag.name,
+                        label: "标签",
+                        extraActions: tags.count > 1 ? [
+                            (title: "复制全部标签", value: tags.map(\.name).joined(separator: ", "), toastLabel: "全部标签")
+                        ] : []
+                    )
                 }
             }
             .padding(.horizontal, 20)
@@ -634,6 +676,8 @@ struct BookDetailView: View {
                 .lineLimit(1)
             Spacer()
         }
+        .contentShape(Rectangle())
+        .copyableText(value, label: label)
     }
 
     private func metadataNavRow(label: String, value: String, route: AppRoute) -> some View {
@@ -656,6 +700,8 @@ struct BookDetailView: View {
             .buttonStyle(.plain)
             Spacer()
         }
+        .contentShape(Rectangle())
+        .copyableText(value, label: label)
     }
 
     // MARK: - Bottom Recommendation Shelves

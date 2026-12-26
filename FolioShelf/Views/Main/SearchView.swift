@@ -225,6 +225,7 @@ struct SearchView: View {
                                 .liquidGlassCapsule()
                             }
                             .buttonStyle(.plain)
+                            .copyableText(term, label: "搜索词")
                         }
                     }
                     .padding(.horizontal, 20)

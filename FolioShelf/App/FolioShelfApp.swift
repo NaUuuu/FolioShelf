@@ -55,6 +55,8 @@ struct RootContainerView: View {
                     }
                 )
             }
+
+            CopyToastOverlay()
         }
         .sheet(isPresented: $appState.showSettingsSheet) {
             SettingsView()
