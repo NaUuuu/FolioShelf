@@ -400,7 +400,7 @@ struct ReaderFontOption: Identifiable, Hashable {
             displayName: "京华老宋体",
             subtitle: "复古铅印 · 经典出版风",
             cssFamily: "'KingHwaOldSong', 'Songti SC', serif",
-            bundledFileName: "KingHwaOldSong.woff2",
+            bundledFileName: "KingHwaOldSong.ttf",
             isChinesePrimary: true
         ),
         ReaderFontOption(
@@ -408,7 +408,7 @@ struct ReaderFontOption: Identifiable, Hashable {
             displayName: "霞鹜文楷",
             subtitle: "温润雅致 · 电子书首选",
             cssFamily: "'LXGWWenKai', 'Kaiti SC', serif",
-            bundledFileName: "LXGWWenKai.woff2",
+            bundledFileName: "LXGWWenKai.ttf",
             isChinesePrimary: true
         ),
         ReaderFontOption(
@@ -416,7 +416,7 @@ struct ReaderFontOption: Identifiable, Hashable {
             displayName: "汇文明朝体",
             subtitle: "古籍明朝 · 典雅清隽",
             cssFamily: "'HuiwenMincho', 'Songti SC', serif",
-            bundledFileName: "HuiwenMincho.woff2",
+            bundledFileName: "HuiwenMincho.ttf",
             isChinesePrimary: true
         ),
         ReaderFontOption(
@@ -424,7 +424,7 @@ struct ReaderFontOption: Identifiable, Hashable {
             displayName: "思源宋体",
             subtitle: "现代精排 · 清晰易读",
             cssFamily: "'SourceHanSerifSC', 'Songti SC', serif",
-            bundledFileName: "SourceHanSerifSC.woff2",
+            bundledFileName: "SourceHanSerifSC.woff",
             isChinesePrimary: true
         ),
         ReaderFontOption(
@@ -432,7 +432,7 @@ struct ReaderFontOption: Identifiable, Hashable {
             displayName: "仓耳今楷",
             subtitle: "现代楷体 · 舒展流畅",
             cssFamily: "'TsangerJinKai', 'Kaiti SC', serif",
-            bundledFileName: "TsangerJinKai.woff2",
+            bundledFileName: "TsangerJinKai.woff",
             isChinesePrimary: true
         ),
         ReaderFontOption(
@@ -440,7 +440,7 @@ struct ReaderFontOption: Identifiable, Hashable {
             displayName: "思源黑体",
             subtitle: "极简无衬线 · 轻快现代",
             cssFamily: "'SourceHanSansSC', 'PingFang SC', sans-serif",
-            bundledFileName: "SourceHanSansSC.woff2",
+            bundledFileName: "SourceHanSansSC.woff",
             isChinesePrimary: true
         ),
 

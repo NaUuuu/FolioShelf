@@ -48,60 +48,27 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks
 
-      - name: Cache bundled WOFF2 reading fonts
+      - name: Cache bundled Chinese reading fonts
         id: font-cache
         uses: actions/cache@v4
         with:
-          path: FolioShelf/Resources/Fonts/*.woff2
-          key: folioshelf-chinese-woff2-fonts-v1
+          path: |
+            FolioShelf/Resources/Fonts/*.ttf
+            FolioShelf/Resources/Fonts/*.woff
+          key: folioshelf-chinese-fonts-native-v1
 
-      - name: Fetch and compress offline Chinese reading fonts (.woff2)
+      - name: Fetch offline Chinese reading fonts
         if: steps.font-cache.outputs.cache-hit != 'true'
         run: |
-          python3 -m venv /tmp/font-venv
-          /tmp/font-venv/bin/pip install --quiet --upgrade pip fonttools brotli
-          /tmp/font-venv/bin/python - <<'PY'
-          import os, urllib.request
-          from concurrent.futures import ThreadPoolExecutor
-          from fontTools.ttLib import TTFont
-
-          out_dir = "FolioShelf/Resources/Fonts"
-          tmp_dir = "/tmp/raw_fonts"
-          os.makedirs(out_dir, exist_ok=True)
-          os.makedirs(tmp_dir, exist_ok=True)
-
-          FONTS = [
-              ("KingHwaOldSong", "ttf", "https://raw.githubusercontent.com/cntrump/imitation_typeface_fonts/main/%E4%BA%AC%E8%8F%AF%E8%80%81%E5%AE%8B%E4%BD%93v2.002.ttf"),
-              ("LXGWWenKai", "ttf", "https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf"),
-              ("HuiwenMincho", "ttf", "https://raw.githubusercontent.com/cntrump/imitation_typeface_fonts/main/%E5%8C%AF%E6%96%87%E6%98%8E%E6%9C%9D%E9%AB%94v1.0.ttf"),
-              ("SourceHanSerifSC", "woff", "https://raw.githubusercontent.com/GeBron/font-collections/master/weread/%E6%80%9D%E6%BA%90%E5%AE%8B%E4%BD%93.woff"),
-              ("TsangerJinKai", "woff", "https://raw.githubusercontent.com/GeBron/font-collections/master/weread/%E4%BB%93%E8%80%B3%E4%BB%8A%E6%A5%B7%E2%80%8505.woff"),
-              ("SourceHanSansSC", "woff", "https://raw.githubusercontent.com/GeBron/font-collections/master/weread/%E6%80%9D%E6%BA%90%E9%BB%91%E4%BD%93.woff"),
-          ]
-
-          def fetch_and_convert(item):
-              name, ext, url = item
-              raw_path = os.path.join(tmp_dir, f"{name}.{ext}")
-              woff2_path = os.path.join(out_dir, f"{name}.woff2")
-              req = urllib.request.Request(url, headers={"User-Agent": "FolioShelf-CI/2.0"})
-              with urllib.request.urlopen(req, timeout=120) as resp, open(raw_path, "wb") as f:
-                  while True:
-                      chunk = resp.read(262144)
-                      if not chunk:
-                          break
-                      f.write(chunk)
-              font = TTFont(raw_path, recalcBBoxes=False, recalcTimestamp=False)
-              font.flavor = "woff2"
-              font.save(woff2_path)
-              font.close()
-              raw_mb = os.path.getsize(raw_path) / (1024 * 1024)
-              out_mb = os.path.getsize(woff2_path) / (1024 * 1024)
-              print(f"Converted {name}: {raw_mb:.2f} MB -> {out_mb:.2f} MB (.woff2)", flush=True)
-
-          with ThreadPoolExecutor(max_workers=3) as pool:
-              list(pool.map(fetch_and_convert, FONTS))
-          PY
-          ls -lh FolioShelf/Resources/Fonts/*.woff2
+          mkdir -p FolioShelf/Resources/Fonts
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/cntrump/imitation_typeface_fonts/main/%E4%BA%AC%E8%8F%AF%E8%80%81%E5%AE%8B%E4%BD%93v2.002.ttf" -o FolioShelf/Resources/Fonts/KingHwaOldSong.ttf &
+          curl -fsSL --retry 3 "https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf" -o FolioShelf/Resources/Fonts/LXGWWenKai.ttf &
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/cntrump/imitation_typeface_fonts/main/%E5%8C%AF%E6%96%87%E6%98%8E%E6%9C%9D%E9%AB%94v1.0.ttf" -o FolioShelf/Resources/Fonts/HuiwenMincho.ttf &
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/GeBron/font-collections/master/weread/%E6%80%9D%E6%BA%90%E5%AE%8B%E4%BD%93.woff" -o FolioShelf/Resources/Fonts/SourceHanSerifSC.woff &
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/GeBron/font-collections/master/weread/%E4%BB%93%E8%80%B3%E4%BB%8A%E6%A5%B7%E2%80%8505.woff" -o FolioShelf/Resources/Fonts/TsangerJinKai.woff &
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/GeBron/font-collections/master/weread/%E6%80%9D%E6%BA%90%E9%BB%91%E4%BD%93.woff" -o FolioShelf/Resources/Fonts/SourceHanSansSC.woff &
+          wait
+          ls -lh FolioShelf/Resources/Fonts/
 
       - name: Install XcodeGen
         run: |
@@ -148,11 +115,11 @@ jobs:
             echo "Build number mismatch!" >&2
             exit 1
           fi
-          for FONT in KingHwaOldSong LXGWWenKai HuiwenMincho SourceHanSerifSC TsangerJinKai SourceHanSansSC; do
-            if [ -f "$APP_PATH/${FONT}.woff2" ] || [ -f "$APP_PATH/Fonts/${FONT}.woff2" ]; then
-              echo "Verified bundled font: ${FONT}.woff2"
+          for FONT in KingHwaOldSong.ttf LXGWWenKai.ttf HuiwenMincho.ttf SourceHanSerifSC.woff TsangerJinKai.woff SourceHanSansSC.woff; do
+            if [ -f "$APP_PATH/${FONT}" ] || [ -f "$APP_PATH/Fonts/${FONT}" ]; then
+              echo "Verified bundled font: ${FONT}"
             else
-              echo "Missing bundled font: ${FONT}.woff2" >&2
+              echo "Missing bundled font: ${FONT}" >&2
               exit 1
             fi
           done
