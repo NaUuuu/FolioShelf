@@ -1163,6 +1163,33 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     const sel = window.getSelection();
                     return sel ? sel.toString().trim() : '';
                 },
+                previewPageSilent: function(pageIdx) {
+                    if (turnStyle === 'scroll') return;
+                    const clamped = Math.min(totalPages - 1, Math.max(0, pageIdx));
+                    cancelActiveAnimation();
+                    stage.style.transition = 'none';
+                    stage.style.opacity = '1';
+                    stage.style.transform = 'translate3d(' + (-clamped * pageWidth) + 'px, 0, 0)';
+                },
+                commitPageFromNative: function(pageIdx) {
+                    if (turnStyle === 'scroll') return;
+                    const clamped = Math.min(totalPages - 1, Math.max(0, pageIdx));
+                    cancelActiveAnimation();
+                    currentPage = clamped;
+                    setStageImmediate(clamped);
+                    reportState();
+                },
+                hitTestIllustration: function(x, y) {
+                    const imgs = content.querySelectorAll('img, image');
+                    for (let i = 0; i < imgs.length; i++) {
+                        const r = imgs[i].getBoundingClientRect();
+                        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+                            const src = imgs[i].getAttribute('src') || imgs[i].getAttribute('href') || imgs[i].getAttribute('xlink:href') || '';
+                            if (src) return src;
+                        }
+                    }
+                    return '';
+                },
                 jumpToTextAnchor: function(snippet, fallbackRatio) {
                     const raw = (snippet || '').replace(/\\s+/g, '').toLowerCase();
                     if (raw.length >= 6) {
