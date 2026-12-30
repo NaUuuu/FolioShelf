@@ -145,7 +145,8 @@ final class ReadingAnalyticsStore: ObservableObject {
         chapterTitle: String,
         progress: Double,
         deltaSeconds: TimeInterval,
-        pagesTurnedDelta: Int
+        pagesTurnedDelta: Int,
+        anchor: ReadingContentAnchor? = nil
     ) {
         guard var entry = statsByBookId[bookId] else { return }
         let now = Date()
@@ -156,6 +157,9 @@ final class ReadingAnalyticsStore: ObservableObject {
         if !chapterTitle.isEmpty { entry.currentChapterTitle = chapterTitle }
         entry.currentProgress = clampedProgress
         entry.maxProgressReached = max(entry.maxProgressReached, clampedProgress)
+        if let anchor, anchor.hasUsableText {
+            entry.readingAnchor = anchor
+        }
         if deltaSeconds > 0 {
             entry.totalReadingSeconds += deltaSeconds
         }
@@ -329,16 +333,27 @@ final class ReadingAnalyticsStore: ObservableObject {
         }
     }
 
-    // MARK: - Bookmarks & Highlights
+    // MARK: - Bookmarks, Highlights & Updated-Book Position Relocation
 
-    func addBookmark(bookId: Int, chapterIndex: Int, chapterTitle: String, pageInChapter: Int, progress: Double, excerpt: String) {
+    func addBookmark(
+        bookId: Int,
+        chapterIndex: Int,
+        chapterTitle: String,
+        pageInChapter: Int,
+        progress: Double,
+        excerpt: String,
+        anchor: ReadingContentAnchor? = nil,
+        localRatioHint: Double? = nil
+    ) {
         guard var entry = statsByBookId[bookId] else { return }
         let bm = BookBookmark(
             chapterIndex: chapterIndex,
             chapterTitle: chapterTitle,
             pageInChapter: pageInChapter,
             progress: progress,
-            excerpt: excerpt
+            excerpt: excerpt,
+            anchor: anchor,
+            localRatioHint: localRatioHint
         )
         entry.bookmarks.insert(bm, at: 0)
         statsByBookId[bookId] = entry
@@ -352,7 +367,16 @@ final class ReadingAnalyticsStore: ObservableObject {
         persist()
     }
 
-    func addHighlight(bookId: Int, chapterIndex: Int, chapterTitle: String, progress: Double, text: String, colorHex: String = "#F6C945", note: String = "") {
+    func addHighlight(
+        bookId: Int,
+        chapterIndex: Int,
+        chapterTitle: String,
+        progress: Double,
+        text: String,
+        colorHex: String = "#F6C945",
+        note: String = "",
+        anchor: ReadingContentAnchor? = nil
+    ) {
         guard var entry = statsByBookId[bookId] else { return }
         let hl = BookHighlight(
             chapterIndex: chapterIndex,
@@ -360,7 +384,8 @@ final class ReadingAnalyticsStore: ObservableObject {
             progress: progress,
             text: text,
             colorHex: colorHex,
-            note: note
+            note: note,
+            anchor: anchor
         )
         entry.highlights.insert(hl, at: 0)
         statsByBookId[bookId] = entry
@@ -370,6 +395,36 @@ final class ReadingAnalyticsStore: ObservableObject {
     func removeHighlight(bookId: Int, highlightId: UUID) {
         guard var entry = statsByBookId[bookId] else { return }
         entry.highlights.removeAll { $0.id == highlightId }
+        statsByBookId[bookId] = entry
+        persist()
+    }
+
+    /// Applies relocated reading position, bookmarks, and highlights after an ebook file on PC was modified & synced.
+    func applyRelocatedPositions(bookId: Int, relocated: RelocatedBookPositions) {
+        guard var entry = statsByBookId[bookId] else { return }
+        if let main = relocated.readingPosition {
+            entry.currentChapterIndex = main.chapterIndex
+            if !main.chapterTitle.isEmpty {
+                entry.currentChapterTitle = main.chapterTitle
+            }
+            entry.currentProgress = main.globalProgress
+            if let pdfPage = main.pdfPageIndex {
+                entry.currentPageInChapter = pdfPage
+            }
+            entry.pendingRelocatedSnippet = main.matchedSnippet.isEmpty ? nil : main.matchedSnippet
+            entry.pendingRelocatedRatio = main.localRatio
+        }
+        entry.bookmarks = relocated.updatedBookmarks
+        entry.highlights = relocated.updatedHighlights
+        statsByBookId[bookId] = entry
+        persist()
+    }
+
+    func consumePendingRelocation(bookId: Int) {
+        guard var entry = statsByBookId[bookId] else { return }
+        guard entry.pendingRelocatedSnippet != nil || entry.pendingRelocatedRatio != nil else { return }
+        entry.pendingRelocatedSnippet = nil
+        entry.pendingRelocatedRatio = nil
         statsByBookId[bookId] = entry
         persist()
     }

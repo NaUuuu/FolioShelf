@@ -478,26 +478,63 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 } else {
                     ratio = totalPages > 1 ? (currentPage / (totalPages - 1)) : 1.0;
                 }
-                const excerpt = getVisibleExcerpt();
+                const anchor = getVisibleAnchor();
                 post('pageChanged', {
                     chapterIndex: chapterIndex,
                     page: currentPage,
                     totalPages: totalPages,
                     ratio: ratio,
-                    excerpt: excerpt
+                    excerpt: anchor.excerpt,
+                    anchorBefore: anchor.before,
+                    anchorCenter: anchor.center,
+                    anchorAfter: anchor.after
                 });
             }
 
-            function getVisibleExcerpt() {
-                const paras = content.querySelectorAll('p, h1, h2, h3');
-                for (let i = 0; i < paras.length; i++) {
-                    const rect = paras[i].getBoundingClientRect();
-                    if (rect.right > 10 && rect.left < window.innerWidth && rect.bottom > 40 && rect.top < window.innerHeight - 40) {
-                        const txt = (paras[i].innerText || '').trim();
-                        if (txt.length >= 6) return txt.slice(0, 68);
+            function getVisibleAnchor() {
+                const blocks = Array.from(content.querySelectorAll('p, h1, h2, h3, h4, li, blockquote, div'))
+                    .filter(el => {
+                        if (el.tagName === 'DIV' && el.querySelector('p, h1, h2, h3, li, blockquote')) return false;
+                        return ((el.innerText || '').trim().length >= 2);
+                    });
+                let visIdx = -1;
+                for (let i = 0; i < blocks.length; i++) {
+                    const rect = blocks[i].getBoundingClientRect();
+                    if (rect.right > 8 && rect.left < window.innerWidth && rect.bottom > 36 && rect.top < window.innerHeight - 36) {
+                        visIdx = i;
+                        break;
                     }
                 }
-                return '';
+                if (visIdx < 0) {
+                    const allTxt = (content.innerText || '').replace(/\\s+/g, ' ').trim();
+                    return { excerpt: allTxt.slice(0, 68), before: '', center: allTxt.slice(0, 180), after: allTxt.slice(180, 300) };
+                }
+                let center = '';
+                let cIdx = visIdx;
+                while (cIdx < blocks.length && center.length < 200) {
+                    const t = (blocks[cIdx].innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (t) center += (center ? ' ' : '') + t;
+                    cIdx++;
+                }
+                let after = '';
+                while (cIdx < blocks.length && after.length < 150) {
+                    const t = (blocks[cIdx].innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (t) after += (after ? ' ' : '') + t;
+                    cIdx++;
+                }
+                let before = '';
+                let bIdx = visIdx - 1;
+                while (bIdx >= 0 && before.length < 150) {
+                    const t = (blocks[bIdx].innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (t) before = t + (before ? ' ' + before : '');
+                    bIdx--;
+                }
+                return {
+                    excerpt: center.slice(0, 68),
+                    before: before.slice(-140),
+                    center: center.slice(0, 200),
+                    after: after.slice(0, 140)
+                };
             }
 
             function goNext() {
@@ -766,6 +803,55 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 getSelectedText: function() {
                     const sel = window.getSelection();
                     return sel ? sel.toString().trim() : '';
+                },
+                jumpToTextAnchor: function(snippet, fallbackRatio) {
+                    const raw = (snippet || '').replace(/\\s+/g, '').toLowerCase();
+                    if (raw.length >= 6) {
+                        const probes = [];
+                        if (raw.length >= 36) probes.push(raw.slice(0, 36));
+                        if (raw.length >= 20) probes.push(raw.slice(0, 20));
+                        probes.push(raw.slice(0, Math.min(12, raw.length)));
+
+                        const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, null);
+                        const nodes = [];
+                        let n;
+                        let combined = '';
+                        const map = [];
+                        while ((n = walker.nextNode())) {
+                            const v = n.nodeValue || '';
+                            for (let i = 0; i < v.length; i++) {
+                                const ch = v[i];
+                                if (/\\s/.test(ch)) continue;
+                                combined += ch.toLowerCase();
+                                map.push({ node: n, offset: i });
+                            }
+                        }
+
+                        for (let p = 0; p < probes.length; p++) {
+                            const hit = combined.indexOf(probes[p]);
+                            if (hit >= 0 && hit < map.length) {
+                                const entry = map[hit];
+                                const range = document.createRange();
+                                range.setStart(entry.node, entry.offset);
+                                range.setEnd(entry.node, Math.min(entry.node.nodeValue.length, entry.offset + 1));
+                                if (turnStyle === 'scroll') {
+                                    const rect = range.getBoundingClientRect();
+                                    viewport.scrollTop = Math.max(0, viewport.scrollTop + rect.top - 96);
+                                } else {
+                                    stage.style.transition = 'none';
+                                    stage.style.transform = 'translate3d(0px, 0, 0)';
+                                    const rect = range.getBoundingClientRect();
+                                    const targetPage = Math.min(totalPages - 1, Math.max(0, Math.floor((rect.left + 4) / Math.max(1, pageWidth))));
+                                    currentPage = targetPage;
+                                    applyPageOffset(false);
+                                }
+                                reportState();
+                                return true;
+                            }
+                        }
+                    }
+                    this.goToRatio(typeof fallbackRatio === 'number' ? fallbackRatio : 0);
+                    return false;
                 },
                 goNext: goNext,
                 goPrev: goPrev

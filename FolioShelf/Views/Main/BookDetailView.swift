@@ -1129,13 +1129,21 @@ struct BookDetailView: View {
                 downloadProgress = max(0.05, progress)
             }
 
+            let remoteSig = await appState.api.fetchRemoteFileSignature(
+                contentPath: format.contentUrl,
+                bookLastModified: book.lastModified,
+                formatSizeBytes: format.sizeBytes
+            )
+
             let record = try downloadStore.saveBook(
                 book: book,
                 format: format.format,
                 tempFileURL: tempURL,
                 suggestedFileName: suggestedName,
                 coverData: coverData,
-                action: .read
+                action: .read,
+                remoteFileSignature: remoteSig,
+                remoteLastModified: book.lastModified
             )
 
             FolioHaptics.success()
@@ -1163,13 +1171,21 @@ struct BookDetailView: View {
                 downloadProgress = max(0.05, progress)
             }
 
+            let remoteSig = await appState.api.fetchRemoteFileSignature(
+                contentPath: format.contentUrl,
+                bookLastModified: book.lastModified,
+                formatSizeBytes: format.sizeBytes
+            )
+
             let record = try downloadStore.saveBook(
                 book: book,
                 format: format.format,
                 tempFileURL: tempURL,
                 suggestedFileName: suggestedName,
                 coverData: coverData,
-                action: shareAfter ? .shared : .downloaded
+                action: shareAfter ? .shared : .downloaded,
+                remoteFileSignature: remoteSig,
+                remoteLastModified: book.lastModified
             )
 
             let wasUnread = (currentReadStatus == .unread)

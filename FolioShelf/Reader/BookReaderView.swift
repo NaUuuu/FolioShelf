@@ -67,6 +67,8 @@ struct BookReaderView: View {
     @State private var parsedBook: ParsedBook?
     @State private var parseError: String?
     @State private var isLoadingBook: Bool = true
+    @State private var activeRecord: DownloadRecord?
+    @State private var readerBookVersion: UUID = UUID()
 
     @State private var settings: ReaderSettings = .load()
     @StateObject private var bridge = ReaderBridgeController()
@@ -202,6 +204,7 @@ struct BookReaderView: View {
                             triggerBookFinished()
                         }
                     )
+                    .id(readerBookVersion)
                     .ignoresSafeArea()
                 } else {
                     ReaderWebView(
@@ -209,6 +212,7 @@ struct BookReaderView: View {
                         initialSettings: settings,
                         controller: bridge
                     )
+                    .id(readerBookVersion)
                     .ignoresSafeArea()
                 }
 
@@ -310,6 +314,9 @@ struct BookReaderView: View {
                         showHUD = false
                         if book.isPDF {
                             pdfJumpTarget = bm.pageInChapter
+                        } else if let ratioHint = bm.localRatioHint {
+                            let snippet = bm.anchor?.centerExcerpt.isEmpty == false ? (bm.anchor?.centerExcerpt ?? bm.excerpt) : bm.excerpt
+                            bridge.loadChapter(bm.chapterIndex, jump: .textAnchor(snippet: snippet, fallbackRatio: ratioHint))
                         } else {
                             bridge.loadChapter(bm.chapterIndex, jump: .page(bm.pageInChapter))
                         }
@@ -1079,24 +1086,26 @@ struct BookReaderView: View {
     private func openAndParseBook() async {
         isLoadingBook = true
         parseError = nil
-        let fileURL = downloadStore.localFileURL(for: record)
+        let currentRec = activeRecord ?? record
+        activeRecord = currentRec
+        let fileURL = downloadStore.localFileURL(for: currentRec)
 
         // Ensure metadata exists in ReadingAnalyticsStore
         analyticsStore.upsertBookMetadata(
-            bookId: record.bookId,
-            title: record.title,
-            authors: record.authors.components(separatedBy: " / ").filter { !$0.isEmpty },
-            seriesName: record.seriesName,
-            seriesIndex: record.seriesIndex
+            bookId: currentRec.bookId,
+            title: currentRec.title,
+            authors: currentRec.authors.components(separatedBy: " / ").filter { !$0.isEmpty },
+            seriesName: currentRec.seriesName,
+            seriesIndex: currentRec.seriesIndex
         )
 
         do {
             let parsed = try await Task.detached(priority: .userInitiated) {
                 try EbookParser.parse(
-                    bookId: record.bookId,
-                    fallbackTitle: record.title,
-                    fallbackAuthor: record.authors,
-                    format: record.format,
+                    bookId: currentRec.bookId,
+                    fallbackTitle: currentRec.title,
+                    fallbackAuthor: currentRec.authors,
+                    format: currentRec.format,
                     fileURL: fileURL
                 )
             }.value
@@ -1104,7 +1113,7 @@ struct BookReaderView: View {
             parsedBook = parsed
             isLoadingBook = false
 
-            let saved = analyticsStore.stats(for: record.bookId)
+            let saved = analyticsStore.stats(for: currentRec.bookId)
             sessionStartedAt = Date()
             lastHeartbeatAt = Date()
             sessionStartProgress = saved?.currentProgress ?? 0
@@ -1119,14 +1128,123 @@ struct BookReaderView: View {
                 currentChapterTitle = parsed.chapters[startChapter].title
                 // Brief yield so WKWebView finishes makeUIView before first load
                 try? await Task.sleep(nanoseconds: 80_000_000)
-                bridge.loadChapter(startChapter, jump: .page(startPage))
+
+                if let snippet = saved?.pendingRelocatedSnippet, !snippet.isEmpty {
+                    let ratio = saved?.pendingRelocatedRatio ?? 0
+                    bridge.loadChapter(startChapter, jump: .textAnchor(snippet: snippet, fallbackRatio: ratio))
+                    analyticsStore.consumePendingRelocation(bookId: currentRec.bookId)
+                } else if let ratio = saved?.pendingRelocatedRatio {
+                    bridge.loadChapter(startChapter, jump: .ratio(ratio))
+                    analyticsStore.consumePendingRelocation(bookId: currentRec.bookId)
+                } else {
+                    bridge.loadChapter(startChapter, jump: .page(startPage))
+                }
+            } else {
+                analyticsStore.consumePendingRelocation(bookId: currentRec.bookId)
             }
 
             startHeartbeatLoop()
+
+            // Non-blocking background check: if the book was edited on PC, auto-update & relocate seamlessly!
+            Task {
+                await checkRemoteUpdateWhileReading(currentRecord: currentRec)
+            }
         } catch {
             parseError = error.localizedDescription
             isLoadingBook = false
         }
+    }
+
+    private func checkRemoteUpdateWhileReading(currentRecord: DownloadRecord) async {
+        guard let synced = await appState.syncSingleBookshelfRecordIfUpdated(currentRecord) else {
+            return
+        }
+        let updatedRec = synced.updatedRecord
+        let updatedURL = downloadStore.localFileURL(for: updatedRec)
+
+        guard let newParsed = try? await Task.detached(priority: .userInitiated, operation: {
+            try EbookParser.parse(
+                bookId: updatedRec.bookId,
+                fallbackTitle: updatedRec.title,
+                fallbackAuthor: updatedRec.authors,
+                format: updatedRec.format,
+                fileURL: updatedURL
+            )
+        }).value else { return }
+
+        // Re-run relocation using the user's live in-reader anchor in case they flipped pages during download
+        var liveStats = analyticsStore.stats(for: updatedRec.bookId)
+        if let liveAnchor = buildCurrentContentAnchor() {
+            liveStats?.readingAnchor = liveAnchor
+        }
+        let finalRelocated: RelocatedBookPositions
+        if let stats = liveStats {
+            finalRelocated = await Task.detached(priority: .userInitiated) {
+                ContentAnchorRelocator.relocateAll(stats: stats, in: newParsed)
+            }.value
+            analyticsStore.applyRelocatedPositions(bookId: updatedRec.bookId, relocated: finalRelocated)
+        } else {
+            finalRelocated = synced.relocated
+        }
+
+        activeRecord = updatedRec
+        chapterPlainTextCache.removeAll()
+        parsedBook = newParsed
+        bridge.resetForBookReload()
+        readerBookVersion = UUID()
+
+        if newParsed.isPDF {
+            if let page = finalRelocated.readingPosition?.pdfPageIndex {
+                pdfJumpTarget = page
+            }
+        } else {
+            setupBridgeCallbacks(book: newParsed)
+            let targetChapter = min(
+                max(0, finalRelocated.readingPosition?.chapterIndex ?? bridge.currentChapterIndex),
+                max(0, newParsed.chapters.count - 1)
+            )
+            currentChapterTitle = newParsed.chapters[targetChapter].title
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if let pos = finalRelocated.readingPosition {
+                if !pos.matchedSnippet.isEmpty {
+                    bridge.loadChapter(targetChapter, jump: .textAnchor(snippet: pos.matchedSnippet, fallbackRatio: pos.localRatio))
+                } else {
+                    bridge.loadChapter(targetChapter, jump: .ratio(pos.localRatio))
+                }
+            } else {
+                bridge.loadChapter(targetChapter, jump: .ratio(globalProgress))
+            }
+        }
+
+        analyticsStore.consumePendingRelocation(bookId: updatedRec.bookId)
+        FolioHaptics.success()
+        showToast("检测到书籍已更新，已自动同步并恢复阅读位置与书签")
+    }
+
+    private func buildCurrentContentAnchor() -> ReadingContentAnchor? {
+        if parsedBook?.isPDF == true, let pdfURL = parsedBook?.pdfURL {
+            guard let doc = PDFDocument(url: pdfURL),
+                  let raw = doc.page(at: pdfCurrentPage)?.string else { return nil }
+            let cleaned = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleaned.count >= 8 else { return nil }
+            return ReadingContentAnchor(
+                centerExcerpt: String(cleaned.prefix(200)),
+                beforeContext: "",
+                afterContext: String(cleaned.dropFirst(min(200, cleaned.count)).prefix(140)),
+                chapterTitle: currentChapterTitle,
+                approximateGlobalProgress: globalProgress
+            )
+        }
+        let center = bridge.currentAnchorCenter.isEmpty ? bridge.currentExcerpt : bridge.currentAnchorCenter
+        let anchor = ReadingContentAnchor(
+            centerExcerpt: center,
+            beforeContext: bridge.currentAnchorBefore,
+            afterContext: bridge.currentAnchorAfter,
+            chapterTitle: currentChapterTitle,
+            approximateGlobalProgress: globalProgress
+        )
+        return anchor.hasUsableText ? anchor : nil
     }
 
     private func setupBridgeCallbacks(book: ParsedBook) {
@@ -1239,13 +1357,22 @@ struct BookReaderView: View {
     private func toggleBookmarkOrAddHighlight() {
         Task {
             let selected = await bridge.fetchSelectedText()
+            let anchor = buildCurrentContentAnchor()
             if !selected.isEmpty {
+                let hlAnchor = ReadingContentAnchor(
+                    centerExcerpt: selected,
+                    beforeContext: anchor?.beforeContext ?? "",
+                    afterContext: anchor?.afterContext ?? "",
+                    chapterTitle: currentChapterTitle,
+                    approximateGlobalProgress: globalProgress
+                )
                 analyticsStore.addHighlight(
                     bookId: record.bookId,
                     chapterIndex: bridge.currentChapterIndex,
                     chapterTitle: currentChapterTitle,
                     progress: globalProgress,
-                    text: selected
+                    text: selected,
+                    anchor: hlAnchor
                 )
                 FolioHaptics.success()
                 showToast("已保存划线标注")
@@ -1256,13 +1383,18 @@ struct BookReaderView: View {
             } else {
                 let page = parsedBook?.isPDF == true ? pdfCurrentPage : bridge.currentPage
                 let excerpt = bridge.currentExcerpt.isEmpty ? currentChapterTitle : bridge.currentExcerpt
+                let localRatio = bridge.totalPagesInChapter > 1
+                    ? Double(bridge.currentPage) / Double(bridge.totalPagesInChapter - 1)
+                    : 0
                 analyticsStore.addBookmark(
                     bookId: record.bookId,
                     chapterIndex: parsedBook?.isPDF == true ? 0 : bridge.currentChapterIndex,
                     chapterTitle: currentChapterTitle,
                     pageInChapter: page,
                     progress: globalProgress,
-                    excerpt: excerpt
+                    excerpt: excerpt,
+                    anchor: anchor,
+                    localRatioHint: parsedBook?.isPDF == true ? nil : localRatio
                 )
                 FolioHaptics.success()
                 showToast("已添加本页书签")
@@ -1305,7 +1437,8 @@ struct BookReaderView: View {
             chapterTitle: chapterTitle,
             progress: progress,
             deltaSeconds: delta,
-            pagesTurnedDelta: pageDelta
+            pagesTurnedDelta: pageDelta,
+            anchor: buildCurrentContentAnchor()
         )
     }
 
@@ -1325,7 +1458,8 @@ struct BookReaderView: View {
                 chapterTitle: currentChapterTitle,
                 progress: globalProgress,
                 deltaSeconds: delta,
-                pagesTurnedDelta: 0
+                pagesTurnedDelta: 0,
+                anchor: buildCurrentContentAnchor()
             )
         }
 

@@ -10,6 +10,7 @@ struct DownloadsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage("folioshelf.bookshelf.sort.v2") private var selectedSortRaw: String = ShelfSortOption.smartNextToRead.rawValue
+    @AppStorage("folioshelf.bookshelf.grid_mode.v2") private var isGridView: Bool = false
     @State private var searchText: String = ""
     @State private var shareURL: URL?
     @State private var showShareSheet: Bool = false
@@ -53,6 +54,20 @@ struct DownloadsView: View {
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 50)
+                    } else if isGridView {
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(), spacing: 14, alignment: .top),
+                                GridItem(.flexible(), spacing: 14, alignment: .top),
+                                GridItem(.flexible(), spacing: 14, alignment: .top)
+                            ],
+                            spacing: 20
+                        ) {
+                            ForEach(rankedItems) { item in
+                                shelfBookGridCard(item)
+                            }
+                        }
+                        .padding(.horizontal, 20)
                     } else {
                         LazyVStack(spacing: 12) {
                             ForEach(rankedItems) { item in
@@ -66,12 +81,22 @@ struct DownloadsView: View {
                 .padding(.bottom, 108)
             }
             .scrollIndicators(.hidden)
+            .refreshable {
+                analyticsStore.evaluatePassiveStatusTransitions()
+                _ = await appState.syncBookshelfUpdatesIfNeeded(force: true)
+            }
+            .task {
+                _ = await appState.syncBookshelfUpdatesIfNeeded(force: false)
+            }
             .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .onReceive(refreshPublisher) {
                 analyticsStore.evaluatePassiveStatusTransitions()
                 withAnimation(.easeOut(duration: 0.25)) {
                     scrollProxy.scrollTo("BOOKSHELF_TOP", anchor: .top)
+                }
+                Task {
+                    _ = await appState.syncBookshelfUpdatesIfNeeded(force: true)
                 }
             }
             .sheet(isPresented: $showShareSheet) {
@@ -192,9 +217,19 @@ struct DownloadsView: View {
             .tint(FolioTheme.accent)
 
             HStack {
-                Text("删除书架文件不会丢失阅读数据")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if appState.isSyncingBookshelf {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在检查电脑端书籍更新…")
+                            .font(.caption2)
+                            .foregroundStyle(FolioTheme.accent)
+                    }
+                } else {
+                    Text("电脑端修改书籍自动同步 · 删除不丢阅读数据")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Spacer()
                 Button {
                     FolioHaptics.light()
@@ -279,6 +314,21 @@ struct DownloadsView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .liquidGlassCapsule()
+
+                Button {
+                    FolioHaptics.selection()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                        isGridView.toggle()
+                    }
+                } label: {
+                    Image(systemName: isGridView ? "list.bullet" : "square.grid.2x2")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 36, height: 36)
+                        .liquidGlassCapsule()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isGridView ? "切换为列表视图" : "切换为封面平铺视图")
             }
 
             if selectedSort == .smartNextToRead {
@@ -295,6 +345,144 @@ struct DownloadsView: View {
             }
         }
         .padding(.horizontal, 20)
+    }
+
+    // MARK: - Shelf Book Cover Grid Card (3-Column Apple Books Style)
+
+    private func shelfBookGridCard(_ item: ShelfRankedItem) -> some View {
+        let record = item.record
+        let stats = item.stats
+        let status = stats?.currentStatus ?? .unread
+        let progress = stats?.currentProgress ?? 0
+
+        return Button {
+            FolioHaptics.medium()
+            appState.openReader(for: record)
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                ZStack(alignment: .topTrailing) {
+                    BookCoverView(
+                        coverPath: nil,
+                        title: record.title,
+                        author: record.authors,
+                        cornerRadius: 10,
+                        alignment: .bottom,
+                        localFallbackImage: downloadStore.localCoverImage(for: record)
+                    )
+
+                    if status != .unread {
+                        let color = FolioTheme.statusColor(for: status)
+                        Image(systemName: status.systemImage)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(4.5)
+                            .background(Circle().fill(color.opacity(0.92)))
+                            .padding(5)
+                    }
+
+                    if progress > 0.01 {
+                        VStack {
+                            Spacer()
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.black.opacity(0.38))
+                                    Capsule()
+                                        .fill(status == .finished ? Color.green : FolioTheme.accent)
+                                        .frame(width: max(4, geo.size.width * CGFloat(min(1, progress))))
+                                }
+                            }
+                            .frame(height: 3.5)
+                            .padding(.horizontal, 6)
+                            .padding(.bottom, 5)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    if selectedSort == .smartNextToRead, !item.reasonBadge.isEmpty {
+                        Text(item.reasonBadge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(smartBadgeColor(for: status, reason: item.reasonBadge))
+                            .lineLimit(1)
+                    } else if let stats, stats.hasAnyReadingActivity {
+                        Text(status == .finished ? "已读完" : "已读 \(stats.progressPercentage)%")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(status == .finished ? .green : FolioTheme.accent)
+                            .lineLimit(1)
+                    }
+
+                    Text(record.title)
+                        .font(.system(.caption, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    Text(record.authors)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            shelfContextMenuItems(record: record, progress: progress)
+        }
+    }
+
+    @ViewBuilder
+    private func shelfContextMenuItems(record: DownloadRecord, progress: Double) -> some View {
+        Button {
+            appState.openReader(for: record)
+        } label: {
+            Label(progress > 0.01 ? "继续阅读" : "开始阅读", systemImage: "book.fill")
+        }
+
+        if appState.isAuthenticated {
+            NavigationLink(value: AppRoute.bookDetail(record.bookId)) {
+                Label("查看书籍详情", systemImage: "info.circle")
+            }
+        }
+
+        Button {
+            downloadStore.markShared(record)
+            shareURL = downloadStore.localFileURL(for: record)
+            showShareSheet = true
+        } label: {
+            Label("分享电子书", systemImage: "square.and.arrow.up")
+        }
+
+        Divider()
+
+        Button {
+            CopyFeedbackCenter.shared.copy(record.title, label: "书名")
+        } label: {
+            Label("复制书名", systemImage: "book")
+        }
+
+        Button {
+            CopyFeedbackCenter.shared.copy(record.authors, label: "作者")
+        } label: {
+            Label("复制作者", systemImage: "person")
+        }
+
+        Button {
+            CopyFeedbackCenter.shared.copy(record.fileName, label: "文件名")
+        } label: {
+            Label("复制文件名", systemImage: "doc.on.doc")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            withAnimation {
+                downloadStore.delete(record)
+            }
+        } label: {
+            Label("移出书架（保留阅读记录）", systemImage: "trash")
+        }
     }
 
     // MARK: - Shelf Book Row

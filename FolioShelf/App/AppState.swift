@@ -31,6 +31,12 @@ final class AppState: ObservableObject {
     // Active full-screen Reader presentation
     @Published var activeReaderRecord: DownloadRecord? = nil
 
+    // Automatic Bookshelf Update Sync state
+    @Published var isSyncingBookshelf: Bool = false
+    @Published var lastSyncedBookTitles: [String] = []
+    private var lastBookshelfSyncAt: Date? = nil
+    private var syncingBookIds: Set<Int> = []
+
     let routeManager: NetworkRouteManager
     let api: CalibreAPIClient
     let recommendationEngine: RecommendationEngine
@@ -185,6 +191,144 @@ final class AppState: ObservableObject {
         } else {
             activeReaderRecord = record
         }
+    }
+
+    // MARK: - Automatic Bookshelf Update Sync & Multi-Anchor Relocation
+
+    /// Checks a single local shelf book against the server; if the file was modified on PC,
+    /// downloads the updated file, atomically replaces it on the Bookshelf, and relocates
+    /// the reading position, bookmarks, and highlights using ContentAnchorRelocator.
+    func syncSingleBookshelfRecordIfUpdated(
+        _ record: DownloadRecord
+    ) async -> (updatedRecord: DownloadRecord, relocated: RelocatedBookPositions)? {
+        guard isAuthenticated, !syncingBookIds.contains(record.bookId) else { return nil }
+        syncingBookIds.insert(record.bookId)
+        defer { syncingBookIds.remove(record.bookId) }
+
+        do {
+            let detail = try await api.fetchBookDetail(id: record.bookId, forceRefresh: true)
+            let normalizedFmt = record.format.uppercased()
+            guard let matchedFormat = detail.formats.first(where: { $0.format.uppercased() == normalizedFmt }) else {
+                return nil
+            }
+
+            let remoteSig = await api.fetchRemoteFileSignature(
+                contentPath: matchedFormat.contentUrl,
+                bookLastModified: detail.lastModified,
+                formatSizeBytes: matchedFormat.sizeBytes
+            )
+
+            // Determine whether the remote file actually changed
+            let needsUpdate: Bool
+            if let existingSig = record.remoteFileSignature, !existingSig.isEmpty {
+                needsUpdate = (remoteSig != nil && remoteSig != existingSig)
+            } else {
+                // Legacy record saved before auto-sync existed: compare byte size first;
+                // if size changed meaningfully (>512B), sync now; otherwise record baseline signature.
+                if let serverSize = matchedFormat.sizeBytes, abs(serverSize - record.fileSize) > 512 {
+                    needsUpdate = true
+                } else {
+                    downloadStore.updateRemoteSignature(
+                        recordId: record.id,
+                        signature: remoteSig,
+                        lastModified: detail.lastModified
+                    )
+                    needsUpdate = false
+                }
+            }
+
+            guard needsUpdate else { return nil }
+
+            // Download updated ebook file (prefer content_url for exact file, fallback to download_url)
+            let dlPath = matchedFormat.downloadUrl
+            let fallbackName = "\(detail.title) - \(detail.authorsDisplay).\(matchedFormat.format.lowercased())"
+            let (tempURL, suggestedName) = try await api.downloadBook(
+                downloadPath: dlPath,
+                fallbackFileName: fallbackName
+            ) { _ in }
+
+            // Refresh cover image too if available
+            var freshCoverData: Data? = nil
+            if let coverPath = detail.coverUrl {
+                let (_, cData) = await api.loadCoverImage(relativePath: coverPath)
+                freshCoverData = cData
+            }
+
+            let updatedRecord = try downloadStore.replaceRecordFile(
+                existingRecordId: record.id,
+                book: detail,
+                format: matchedFormat.format,
+                tempFileURL: tempURL,
+                suggestedFileName: suggestedName,
+                coverData: freshCoverData,
+                remoteFileSignature: remoteSig,
+                remoteLastModified: detail.lastModified
+            )
+
+            // Parse updated ebook & relocate reading position + bookmarks + highlights off the main thread
+            let updatedFileURL = downloadStore.localFileURL(for: updatedRecord)
+            let existingStats = analyticsStore.stats(for: record.bookId)
+
+            var relocatedPositions = RelocatedBookPositions(
+                readingPosition: nil,
+                updatedBookmarks: existingStats?.bookmarks ?? [],
+                updatedHighlights: existingStats?.highlights ?? []
+            )
+
+            if let stats = existingStats, EbookParser.isFormatNativelyReadable(updatedRecord.format) {
+                if let parsed = try? await Task.detached(priority: .userInitiated, operation: {
+                    try EbookParser.parse(
+                        bookId: updatedRecord.bookId,
+                        fallbackTitle: updatedRecord.title,
+                        fallbackAuthor: updatedRecord.authors,
+                        format: updatedRecord.format,
+                        fileURL: updatedFileURL
+                    )
+                }).value {
+                    let relocated = await Task.detached(priority: .userInitiated) {
+                        ContentAnchorRelocator.relocateAll(stats: stats, in: parsed)
+                    }.value
+                    analyticsStore.applyRelocatedPositions(bookId: updatedRecord.bookId, relocated: relocated)
+                    relocatedPositions = relocated
+                }
+            }
+
+            return (updatedRecord, relocatedPositions)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Scans all books currently on the local Bookshelf and auto-updates any book modified on PC.
+    @discardableResult
+    func syncBookshelfUpdatesIfNeeded(force: Bool = false) async -> [String] {
+        guard isAuthenticated, !downloadStore.records.isEmpty else { return [] }
+        if !force, let last = lastBookshelfSyncAt, Date().timeIntervalSince(last) < 120 {
+            return []
+        }
+        guard !isSyncingBookshelf else { return [] }
+
+        isSyncingBookshelf = true
+        lastBookshelfSyncAt = Date()
+        defer { isSyncingBookshelf = false }
+
+        let snapshot = downloadStore.records
+        var updatedTitles: [String] = []
+
+        for rec in snapshot {
+            if let result = await syncSingleBookshelfRecordIfUpdated(rec) {
+                updatedTitles.append(result.updatedRecord.title)
+            }
+        }
+
+        if !updatedTitles.isEmpty {
+            lastSyncedBookTitles = updatedTitles
+            let summary = updatedTitles.count == 1
+                ? "《\(updatedTitles[0])》已自动更新并同步阅读位置与书签"
+                : "已自动更新书架中 \(updatedTitles.count) 本书并同步阅读位置"
+            CopyFeedbackCenter.shared.showNotice(summary)
+        }
+        return updatedTitles
     }
 
     func switchNetworkRouteAndRefresh() async {

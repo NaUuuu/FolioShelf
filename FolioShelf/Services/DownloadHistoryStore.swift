@@ -88,7 +88,9 @@ final class DownloadHistoryStore: ObservableObject {
         tempFileURL: URL,
         suggestedFileName: String,
         coverData: Data?,
-        action: DownloadActionKind
+        action: DownloadActionKind,
+        remoteFileSignature: String? = nil,
+        remoteLastModified: String? = nil
     ) throws -> DownloadRecord {
         let normalizedFormat = format.uppercased()
         let sanitizedName = Self.sanitizeFileName(suggestedFileName, fallbackTitle: book.title, ext: format.lowercased())
@@ -135,13 +137,114 @@ final class DownloadHistoryStore: ObservableObject {
             savedAt: Date(),
             actionKind: action,
             seriesName: book.series?.name,
-            seriesIndex: book.seriesIndex
+            seriesIndex: book.seriesIndex,
+            remoteFileSignature: remoteFileSignature,
+            remoteLastModified: remoteLastModified ?? book.lastModified
         )
 
         records.insert(record, at: 0)
         enforceLimit()
         persist()
         return record
+    }
+
+    /// Atomically replaces the local file of an existing bookshelf record after detecting a PC-side edit,
+    /// keeping the record's UUID, savedAt timestamp, and actionKind intact.
+    @discardableResult
+    func replaceRecordFile(
+        existingRecordId: UUID,
+        book: BookDetail,
+        format: String,
+        tempFileURL: URL,
+        suggestedFileName: String,
+        coverData: Data?,
+        remoteFileSignature: String?,
+        remoteLastModified: String?
+    ) throws -> DownloadRecord {
+        guard let idx = records.firstIndex(where: { $0.id == existingRecordId }) else {
+            return try saveBook(
+                book: book,
+                format: format,
+                tempFileURL: tempFileURL,
+                suggestedFileName: suggestedFileName,
+                coverData: coverData,
+                action: .read,
+                remoteFileSignature: remoteFileSignature,
+                remoteLastModified: remoteLastModified
+            )
+        }
+        let old = records[idx]
+        let normalizedFormat = format.uppercased()
+        let sanitizedName = Self.sanitizeFileName(suggestedFileName, fallbackTitle: book.title, ext: format.lowercased())
+        let storedFileName = "\(book.id)_\(sanitizedName)"
+        let destinationURL = baseDirectory.appendingPathComponent(storedFileName)
+
+        if old.fileName != storedFileName {
+            try? FileManager.default.removeItem(at: localFileURL(for: old))
+        }
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try? FileManager.default.removeItem(at: destinationURL)
+        }
+        try FileManager.default.moveItem(at: tempFileURL, to: destinationURL)
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: destinationURL.path)
+        let fileSize = (attrs?[.size] as? Int64) ?? 0
+
+        var coverFileName = old.coverFileName
+        if let coverData, !coverData.isEmpty {
+            if let oldCover = old.coverFileName {
+                try? FileManager.default.removeItem(at: coversDirectory.appendingPathComponent(oldCover))
+            }
+            let name = "cover_\(book.id)_\(UUID().uuidString.prefix(8)).img"
+            let coverURL = coversDirectory.appendingPathComponent(name)
+            if (try? coverData.write(to: coverURL, options: .atomic)) != nil {
+                coverFileName = name
+            }
+        }
+
+        let updated = DownloadRecord(
+            id: old.id,
+            bookId: book.id,
+            title: book.title,
+            authors: book.authorsDisplay,
+            format: normalizedFormat,
+            fileName: storedFileName,
+            fileSize: fileSize,
+            coverFileName: coverFileName,
+            savedAt: old.savedAt,
+            actionKind: old.actionKind,
+            seriesName: book.series?.name,
+            seriesIndex: book.seriesIndex,
+            remoteFileSignature: remoteFileSignature,
+            remoteLastModified: remoteLastModified ?? book.lastModified
+        )
+        records[idx] = updated
+        persist()
+        return updated
+    }
+
+    /// Baselines remote signature on legacy shelf records that were saved before auto-sync existed.
+    func updateRemoteSignature(recordId: UUID, signature: String?, lastModified: String?) {
+        guard let idx = records.firstIndex(where: { $0.id == recordId }) else { return }
+        let old = records[idx]
+        let updated = DownloadRecord(
+            id: old.id,
+            bookId: old.bookId,
+            title: old.title,
+            authors: old.authors,
+            format: old.format,
+            fileName: old.fileName,
+            fileSize: old.fileSize,
+            coverFileName: old.coverFileName,
+            savedAt: old.savedAt,
+            actionKind: old.actionKind,
+            seriesName: old.seriesName,
+            seriesIndex: old.seriesIndex,
+            remoteFileSignature: signature,
+            remoteLastModified: lastModified ?? old.remoteLastModified
+        )
+        records[idx] = updated
+        persist()
     }
 
     /// Touches an existing record when re-shared from book detail or history, moving it to the top.
@@ -160,7 +263,9 @@ final class DownloadHistoryStore: ObservableObject {
             savedAt: Date(),
             actionKind: .shared,
             seriesName: old.seriesName,
-            seriesIndex: old.seriesIndex
+            seriesIndex: old.seriesIndex,
+            remoteFileSignature: old.remoteFileSignature,
+            remoteLastModified: old.remoteLastModified
         )
         records.insert(updated, at: 0)
         enforceLimit()

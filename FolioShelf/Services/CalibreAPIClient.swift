@@ -968,6 +968,45 @@ final class CalibreAPIClient {
         }
     }
 
+    // MARK: - Remote File Signature Check (Detects PC-Side Book Content Edits)
+
+    /// Queries the real on-disk book file via `HEAD /show/<bookId>/<format>` (unlike `/download/...` which
+    /// regenerates temp files on each hit, `/show/...` exposes the real filesystem ETag & Last-Modified!).
+    func fetchRemoteFileSignature(
+        contentPath: String?,
+        bookLastModified: String?,
+        formatSizeBytes: Int64?
+    ) async -> String? {
+        if let contentPath, !contentPath.isEmpty {
+            do {
+                let baseURL = try await currentBaseURL()
+                try await ensureAuthenticated(for: baseURL)
+                let url = try buildURL(baseURL: baseURL, path: contentPath)
+                var req = URLRequest(url: url)
+                req.httpMethod = "HEAD"
+                req.timeoutInterval = 12
+                req.setValue("1", forHTTPHeaderField: "X-CWNG-Client")
+
+                let (_, resp) = try await session.data(for: req)
+                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    let etag = http.value(forHTTPHeaderField: "ETag") ?? ""
+                    let lastMod = http.value(forHTTPHeaderField: "Last-Modified") ?? ""
+                    let contentLen = http.value(forHTTPHeaderField: "Content-Length") ?? ""
+                    if !etag.isEmpty || !lastMod.isEmpty {
+                        return "show|etag=\(etag)|lm=\(lastMod)|len=\(contentLen)"
+                    }
+                }
+            } catch {
+                // Fall back to BookDetail metadata signature below
+            }
+        }
+
+        let lm = bookLastModified ?? ""
+        let sz = formatSizeBytes.map(String.init) ?? ""
+        guard !lm.isEmpty || !sz.isEmpty else { return nil }
+        return "meta|lm=\(lm)|sz=\(sz)"
+    }
+
     // MARK: - Book File Download with Live Progress
 
     func downloadBook(

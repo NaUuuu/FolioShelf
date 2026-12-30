@@ -1,7 +1,23 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Reading Session & Annotations
+// MARK: - Reading Session, Content Anchors & Annotations
+
+/// Rich multi-context text anchor captured around a reading position, bookmark, or highlight.
+/// Enables accurate relocation even after an ebook is edited or has chapters added/removed on PC.
+struct ReadingContentAnchor: Codable, Equatable {
+    let centerExcerpt: String
+    let beforeContext: String
+    let afterContext: String
+    let chapterTitle: String
+    let approximateGlobalProgress: Double
+
+    var hasUsableText: Bool {
+        centerExcerpt.trimmingCharacters(in: .whitespacesAndNewlines).count >= 8
+            || beforeContext.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12
+            || afterContext.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12
+    }
+}
 
 struct ReadingSessionRecord: Codable, Identifiable, Equatable {
     let id: UUID
@@ -41,6 +57,8 @@ struct BookBookmark: Codable, Identifiable, Equatable {
     let progress: Double
     let excerpt: String
     let createdAt: Date
+    let anchor: ReadingContentAnchor?
+    let localRatioHint: Double?
 
     init(
         id: UUID = UUID(),
@@ -49,7 +67,9 @@ struct BookBookmark: Codable, Identifiable, Equatable {
         pageInChapter: Int,
         progress: Double,
         excerpt: String,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        anchor: ReadingContentAnchor? = nil,
+        localRatioHint: Double? = nil
     ) {
         self.id = id
         self.chapterIndex = chapterIndex
@@ -58,6 +78,8 @@ struct BookBookmark: Codable, Identifiable, Equatable {
         self.progress = progress
         self.excerpt = excerpt
         self.createdAt = createdAt
+        self.anchor = anchor
+        self.localRatioHint = localRatioHint
     }
 }
 
@@ -70,6 +92,7 @@ struct BookHighlight: Codable, Identifiable, Equatable {
     let colorHex: String
     let note: String
     let createdAt: Date
+    let anchor: ReadingContentAnchor?
 
     init(
         id: UUID = UUID(),
@@ -79,7 +102,8 @@ struct BookHighlight: Codable, Identifiable, Equatable {
         text: String,
         colorHex: String = "#F6C945",
         note: String = "",
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        anchor: ReadingContentAnchor? = nil
     ) {
         self.id = id
         self.chapterIndex = chapterIndex
@@ -89,6 +113,7 @@ struct BookHighlight: Codable, Identifiable, Equatable {
         self.colorHex = colorHex
         self.note = note
         self.createdAt = createdAt
+        self.anchor = anchor
     }
 }
 
@@ -114,6 +139,9 @@ struct BookReadingStats: Codable, Identifiable, Equatable {
     var currentChapterIndex: Int = 0
     var currentPageInChapter: Int = 0
     var currentChapterTitle: String = ""
+    var readingAnchor: ReadingContentAnchor? = nil
+    var pendingRelocatedSnippet: String? = nil
+    var pendingRelocatedRatio: Double? = nil
 
     var firstReadAt: Date?
     var lastReadAt: Date?

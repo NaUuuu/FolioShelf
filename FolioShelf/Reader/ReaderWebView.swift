@@ -6,6 +6,7 @@ enum ReaderJumpTarget {
     case ratio(Double)                                      // 0.0 ... 1.0
     case illustration(Int)                                  // DOM index of <img> / <image>
     case searchMatch(keyword: String, occurrenceIndex: Int) // Highlight keyword & jump to exact hit
+    case textAnchor(snippet: String, fallbackRatio: Double) // Relocate to exact text snippet after book update
 }
 
 @MainActor
@@ -17,6 +18,9 @@ final class ReaderBridgeController: ObservableObject {
     @Published var currentPage: Int = 0
     @Published var totalPagesInChapter: Int = 1
     @Published var currentExcerpt: String = ""
+    var currentAnchorBefore: String = ""
+    var currentAnchorCenter: String = ""
+    var currentAnchorAfter: String = ""
 
     private var pendingJump: ReaderJumpTarget?
     private var pendingChapterIndex: Int?
@@ -27,6 +31,14 @@ final class ReaderBridgeController: ObservableObject {
     var onChapterEdge: ((String) -> Void)?
     var onToggleHUD: (() -> Void)?
     var onIllustrationTapped: ((String) -> Void)?
+
+    func resetForBookReload() {
+        loadedChapterIndex = -1
+        pendingChapterIndex = nil
+        pendingJump = nil
+        webView = nil
+        schemeHandler = nil
+    }
 
     func attachWebView(_ webView: WKWebView, schemeHandler: ReaderSchemeHandler) {
         self.webView = webView
@@ -87,6 +99,9 @@ final class ReaderBridgeController: ObservableObject {
             activeSearchKeyword = keyword
             let escaped = Self.jsStringLiteral(keyword)
             webView.evaluateJavaScript("window.FolioReader && window.FolioReader.highlightSearch(\(escaped), \(occurrenceIndex));")
+        case .textAnchor(let snippet, let fallbackRatio):
+            let escaped = Self.jsStringLiteral(snippet)
+            webView.evaluateJavaScript("window.FolioReader && window.FolioReader.jumpToTextAnchor(\(escaped), \(fallbackRatio));")
         }
     }
 
@@ -220,6 +235,9 @@ struct ReaderWebView: UIViewRepresentable {
                     controller.currentPage = page
                     controller.totalPagesInChapter = total
                     controller.currentExcerpt = excerpt
+                    controller.currentAnchorBefore = body["anchorBefore"] as? String ?? ""
+                    controller.currentAnchorCenter = body["anchorCenter"] as? String ?? excerpt
+                    controller.currentAnchorAfter = body["anchorAfter"] as? String ?? ""
                     controller.onPageChanged?(ch, page, total, ratio, excerpt)
 
                 case "chapterEdge":

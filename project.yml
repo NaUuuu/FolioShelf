@@ -26,6 +26,8 @@ targets:
       - path: FolioShelf
         excludes:
           - "Resources/Info.plist"
+    dependencies:
+      - sdk: libz.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nauuuu.folioshelf

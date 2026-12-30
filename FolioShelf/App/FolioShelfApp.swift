@@ -105,6 +105,9 @@ struct RootContainerView: View {
                 appState.analyticsStore.evaluatePassiveStatusTransitions()
                 appState.scanDocumentsInbox()
                 appState.presentPendingImportIfReady()
+                Task {
+                    _ = await appState.syncBookshelfUpdatesIfNeeded(force: false)
+                }
             }
         }
         .onChange(of: appState.isAuthenticated) { _, authed in

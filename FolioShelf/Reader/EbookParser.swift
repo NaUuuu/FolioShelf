@@ -98,7 +98,7 @@ enum EbookParser {
         let size = (attrs?[.size] as? Int64) ?? 0
         let mod = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let sig = "\(bookId)_\(format.lowercased())_\(size)_\(Int(mod))"
-        return caches.appendingPathComponent("ReaderExtracted", isDirectory: true).appendingPathComponent(sig, isDirectory: true)
+        return caches.appendingPathComponent("ReaderExtractedV2", isDirectory: true).appendingPathComponent(sig, isDirectory: true)
     }
 
     // MARK: - EPUB 2 & EPUB 3 Parser
