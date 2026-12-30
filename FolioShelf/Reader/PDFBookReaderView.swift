@@ -50,6 +50,12 @@ struct PDFBookReaderView: UIViewRepresentable {
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
         pdfView.backgroundColor = UIColor(theme.backgroundColor)
+        if context.coordinator.lastPageTurnStyle != pageTurnStyle {
+            context.coordinator.lastPageTurnStyle = pageTurnStyle
+            pdfView.displayDirection = (pageTurnStyle == .scroll) ? .vertical : .horizontal
+            pdfView.displayMode = (pageTurnStyle == .scroll) ? .singlePageContinuous : .singlePage
+            pdfView.usePageViewController(pageTurnStyle != .scroll, withViewOptions: nil)
+        }
         if let target = targetPageIndex, let doc = pdfView.document {
             let clamped = min(max(0, target), max(0, doc.pageCount - 1))
             if let page = doc.page(at: clamped) {
@@ -64,9 +70,11 @@ struct PDFBookReaderView: UIViewRepresentable {
     final class Coordinator: NSObject {
         let parent: PDFBookReaderView
         weak var pdfView: PDFView?
+        var lastPageTurnStyle: PageTurnStyle
 
         init(_ parent: PDFBookReaderView) {
             self.parent = parent
+            self.lastPageTurnStyle = parent.pageTurnStyle
         }
 
         deinit {

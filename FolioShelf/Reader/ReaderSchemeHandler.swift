@@ -261,7 +261,7 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             height: 100%;
             will-change: transform, opacity;
         }
-        #reader-content {
+        #reader-content, #turn-clone-content {
             padding: 64px var(--pad-x) 62px var(--pad-x);
             color: var(--fg) !important;
             font-family: var(--font-family) !important;
@@ -272,7 +272,8 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             overflow-wrap: break-word;
         }
         /* Horizontal Paginated Mode (Apple Books multi-column) */
-        body.paginated #reader-content {
+        body.paginated #reader-content,
+        body.paginated #turn-clone-content {
             height: 100vh;
             column-gap: calc(var(--pad-x) * 2);
             column-fill: auto;
@@ -294,17 +295,17 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             padding-bottom: 120px;
         }
         /* Typography polish */
-        #reader-content p, #reader-content div, #reader-content span, #reader-content li, #reader-content blockquote {
+        .reader-article p, .reader-article div, .reader-article span, .reader-article li, .reader-article blockquote {
             color: inherit !important;
             background: transparent !important;
             font-family: var(--font-family) !important;
             line-height: var(--line-height) !important;
         }
-        #reader-content p {
+        .reader-article p {
             margin: 0 0 var(--para-gap) 0;
             text-indent: var(--indent);
         }
-        #reader-content h1, #reader-content h2, #reader-content h3, #reader-content h4 {
+        .reader-article h1, .reader-article h2, .reader-article h3, .reader-article h4 {
             font-family: var(--font-family) !important;
             color: var(--fg) !important;
             font-weight: 700;
@@ -313,10 +314,10 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             margin: 0.6em 0 0.85em 0;
             break-after: avoid;
         }
-        #reader-content h1 { font-size: 1.42em; }
-        #reader-content h2 { font-size: 1.24em; }
-        #reader-content h3 { font-size: 1.12em; }
-        #reader-content img, #reader-content svg {
+        .reader-article h1 { font-size: 1.42em; }
+        .reader-article h2 { font-size: 1.24em; }
+        .reader-article h3 { font-size: 1.12em; }
+        .reader-article img, .reader-article svg {
             max-width: 100% !important;
             max-height: calc(100vh - 148px) !important;
             width: auto !important;
@@ -329,7 +330,7 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             cursor: pointer;
             transition: box-shadow 0.45s ease, transform 0.35s ease;
         }
-        #reader-content .cbz-page {
+        .reader-article .cbz-page {
             display: flex;
             align-items: center;
             justify-content: center;
@@ -351,36 +352,89 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             box-shadow: 0 0 0 2px rgba(255, 149, 0, 0.85);
             border-radius: 3px;
         }
-        /* Realistic 3D Page-Curl Shadow Overlay */
-        #curl-shadow {
+        /* Interactive Page-Curl & Cross-Dissolve Overlay Layers */
+        #turn-overlay {
             position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 30;
+            overflow: hidden;
+            display: none;
+        }
+        #turn-page-clip {
+            position: absolute;
+            inset: 0;
+            overflow: hidden;
+            background: var(--bg);
+            will-change: clip-path, opacity;
+        }
+        #turn-clone-stage {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            will-change: transform;
+        }
+        #curl-inner-crease {
+            position: absolute;
             top: 0;
             bottom: 0;
-            width: 68px;
-            pointer-events: none;
-            opacity: 0;
-            z-index: 40;
-            transition: opacity 0.22s ease;
-        }
-        #curl-shadow.active-next {
-            right: 0;
-            background: linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 45%, transparent);
-            opacity: 1;
-        }
-        #curl-shadow.active-prev {
             left: 0;
-            background: linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 45%, transparent);
-            opacity: 1;
+            width: 28px;
+            pointer-events: none;
+            background: linear-gradient(to left, rgba(0,0,0,0.20), rgba(0,0,0,0.06) 55%, transparent);
+            will-change: transform, opacity;
+            display: none;
+        }
+        #curl-back-flap {
+            position: absolute;
+            top: -12px;
+            bottom: -12px;
+            left: 0;
+            width: 56px;
+            pointer-events: none;
+            background:
+                linear-gradient(
+                    to right,
+                    rgba(0,0,0,0.26) 0%,
+                    rgba(255,255,255,0.26) 24%,
+                    rgba(255,255,255,0.08) 52%,
+                    rgba(0,0,0,0.16) 86%,
+                    rgba(0,0,0,0.34) 100%
+                ),
+                var(--bg);
+            box-shadow: 10px 0 28px rgba(0,0,0,0.32), -2px 0 10px rgba(0,0,0,0.16);
+            will-change: transform, width, opacity;
+            display: none;
+        }
+        #curl-cast-shadow {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            width: 84px;
+            pointer-events: none;
+            background: linear-gradient(to right, rgba(0,0,0,0.34), rgba(0,0,0,0.13) 42%, transparent);
+            will-change: transform, opacity;
+            display: none;
         }
         </style>
         </head>
         <body class="\(isScrollMode ? "scroll-mode" : "paginated")">
         <div id="reader-viewport">
             <div id="reader-stage">
-                <article id="reader-content">\(bodyHTML)</article>
+                <article id="reader-content" class="reader-article">\(bodyHTML)</article>
             </div>
         </div>
-        <div id="curl-shadow"></div>
+        <div id="turn-overlay" aria-hidden="true">
+            <div id="turn-page-clip">
+                <div id="turn-clone-stage">
+                    <article id="turn-clone-content" class="reader-article"></article>
+                </div>
+            </div>
+            <div id="curl-inner-crease"></div>
+            <div id="curl-back-flap"></div>
+            <div id="curl-cast-shadow"></div>
+        </div>
         <script>
         (function() {
             const chapterIndex = \(chapterIndex);
@@ -388,13 +442,27 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             let currentPage = 0;
             let totalPages = 1;
             let pageWidth = window.innerWidth;
-            let isAnimating = false;
             let touchStartX = 0, touchStartY = 0, touchDeltaX = 0, touchStartTime = 0, isDraggingHorizontal = false;
+
+            // Active animation & interactive drag state for Curl / Fade / Slide
+            let activeRaf = 0;
+            let activeFinishCb = null;
+            let dragMode = null;       // 'slide' | 'curl' | 'fade'
+            let dragDir = null;        // 'next' | 'prev'
+            let dragTargetPage = 0;
+            let dragProgress = 0;      // 0..1
+            let cloneSynced = false;
 
             const viewport = document.getElementById('reader-viewport');
             const stage = document.getElementById('reader-stage');
             const content = document.getElementById('reader-content');
-            const curlShadow = document.getElementById('curl-shadow');
+            const turnOverlay = document.getElementById('turn-overlay');
+            const turnPageClip = document.getElementById('turn-page-clip');
+            const turnCloneStage = document.getElementById('turn-clone-stage');
+            const turnCloneContent = document.getElementById('turn-clone-content');
+            const curlCrease = document.getElementById('curl-inner-crease');
+            const curlBackFlap = document.getElementById('curl-back-flap');
+            const curlCastShadow = document.getElementById('curl-cast-shadow');
 
             function post(name, payload) {
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name]) {
@@ -402,7 +470,155 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 }
             }
 
+            function ensureCloneSynced() {
+                if (!cloneSynced) {
+                    turnCloneContent.innerHTML = content.innerHTML;
+                    cloneSynced = true;
+                }
+            }
+
+            function setStageImmediate(pageIdx) {
+                stage.style.transition = 'none';
+                stage.style.opacity = '1';
+                stage.style.transform = 'translate3d(' + (-pageIdx * pageWidth) + 'px, 0, 0)';
+            }
+
+            function hideOverlay() {
+                turnOverlay.style.display = 'none';
+                turnPageClip.style.clipPath = 'none';
+                turnPageClip.style.webkitClipPath = 'none';
+                turnPageClip.style.opacity = '1';
+                curlCrease.style.display = 'none';
+                curlBackFlap.style.display = 'none';
+                curlCastShadow.style.display = 'none';
+            }
+
+            function cancelActiveAnimation() {
+                if (activeRaf) {
+                    cancelAnimationFrame(activeRaf);
+                    activeRaf = 0;
+                }
+                if (activeFinishCb) {
+                    const cb = activeFinishCb;
+                    activeFinishCb = null;
+                    cb();
+                } else {
+                    hideOverlay();
+                }
+            }
+
+            // Render a single frame of the realistic physical page-curl at fold coordinate foldX (0..pageWidth)
+            function renderCurlFrame(foldX) {
+                const clampedX = Math.max(0, Math.min(pageWidth, foldX));
+                const rightClip = Math.max(0, pageWidth - clampedX);
+                const ratio = clampedX / Math.max(1, pageWidth);
+                // Intensity peaks mid-page and eases smoothly to 0 at flat edges
+                const arc = Math.sin(ratio * Math.PI);
+                const flapWidth = Math.round(22 + 52 * arc);
+
+                const insetVal = 'inset(0px ' + rightClip.toFixed(1) + 'px 0px 0px)';
+                turnPageClip.style.clipPath = insetVal;
+                turnPageClip.style.webkitClipPath = insetVal;
+                turnPageClip.style.opacity = '1';
+
+                const shadowOpacity = Math.min(1, arc * 1.35);
+
+                curlCrease.style.display = 'block';
+                curlCrease.style.transform = 'translate3d(' + (clampedX - 28).toFixed(1) + 'px, 0, 0)';
+                curlCrease.style.opacity = shadowOpacity.toFixed(3);
+
+                curlBackFlap.style.display = 'block';
+                curlBackFlap.style.width = flapWidth + 'px';
+                curlBackFlap.style.transform = 'translate3d(' + Math.max(-flapWidth, clampedX - flapWidth * 0.22).toFixed(1) + 'px, 0, 0)';
+                curlBackFlap.style.opacity = Math.min(1, arc * 2.2 + 0.15).toFixed(3);
+
+                curlCastShadow.style.display = 'block';
+                curlCastShadow.style.transform = 'translate3d(' + (clampedX + flapWidth * 0.72).toFixed(1) + 'px, 0, 0)';
+                curlCastShadow.style.opacity = shadowOpacity.toFixed(3);
+            }
+
+            function animateValue(fromVal, toVal, durationMs, onStep, onDone) {
+                if (activeRaf) cancelAnimationFrame(activeRaf);
+                const start = performance.now();
+                let finished = false;
+                const finish = () => {
+                    if (finished) return;
+                    finished = true;
+                    activeRaf = 0;
+                    activeFinishCb = null;
+                    onDone();
+                };
+                activeFinishCb = finish;
+
+                function tick(now) {
+                    const t = Math.min(1, Math.max(0, (now - start) / Math.max(1, durationMs)));
+                    // Smooth cubic ease-out for natural paper settle
+                    const eased = 1 - Math.pow(1 - t, 3);
+                    onStep(fromVal + (toVal - fromVal) * eased);
+                    if (t < 1) {
+                        activeRaf = requestAnimationFrame(tick);
+                    } else {
+                        finish();
+                    }
+                }
+                activeRaf = requestAnimationFrame(tick);
+            }
+
+            function startCurlTurn(fromPage, toPage, direction) {
+                cancelActiveAnimation();
+                ensureCloneSynced();
+
+                if (direction === 'next') {
+                    // Underlying page is the destination (stationary), top peeling page is fromPage
+                    setStageImmediate(toPage);
+                    turnCloneStage.style.transform = 'translate3d(' + (-fromPage * pageWidth) + 'px, 0, 0)';
+                    turnOverlay.style.display = 'block';
+                    void turnCloneContent.offsetWidth;
+                    renderCurlFrame(pageWidth);
+                    animateValue(pageWidth, 0, 380, renderCurlFrame, () => {
+                        setStageImmediate(toPage);
+                        hideOverlay();
+                    });
+                } else {
+                    // Underlying page is fromPage (stationary), previous page (toPage) unrolls from left edge
+                    setStageImmediate(fromPage);
+                    turnCloneStage.style.transform = 'translate3d(' + (-toPage * pageWidth) + 'px, 0, 0)';
+                    turnOverlay.style.display = 'block';
+                    void turnCloneContent.offsetWidth;
+                    renderCurlFrame(0);
+                    animateValue(0, pageWidth, 380, renderCurlFrame, () => {
+                        setStageImmediate(toPage);
+                        hideOverlay();
+                    });
+                }
+            }
+
+            function startFadeTurn(fromPage, toPage) {
+                cancelActiveAnimation();
+                ensureCloneSynced();
+
+                // Underlying stage immediately shows destination page; top ghost dissolves cleanly 1 -> 0
+                setStageImmediate(toPage);
+                turnCloneStage.style.transform = 'translate3d(' + (-fromPage * pageWidth) + 'px, 0, 0)';
+                curlCrease.style.display = 'none';
+                curlBackFlap.style.display = 'none';
+                curlCastShadow.style.display = 'none';
+                turnPageClip.style.clipPath = 'none';
+                turnPageClip.style.webkitClipPath = 'none';
+                turnPageClip.style.opacity = '1';
+                turnOverlay.style.display = 'block';
+                void turnCloneContent.offsetWidth;
+
+                animateValue(1, 0, 290, (op) => {
+                    turnPageClip.style.opacity = op.toFixed(3);
+                }, () => {
+                    setStageImmediate(toPage);
+                    hideOverlay();
+                });
+            }
+
             function recalcLayout(preserveRatio) {
+                cancelActiveAnimation();
                 const oldRatio = totalPages > 1 ? (currentPage / (totalPages - 1)) : 0;
                 pageWidth = window.innerWidth;
                 if (turnStyle === 'scroll') {
@@ -431,41 +647,35 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 reportState();
             }
 
-            function applyPageOffset(animated, direction) {
+            function applyPageOffset(animated, direction, explicitFromPage) {
                 if (turnStyle === 'scroll') return;
                 const x = -currentPage * pageWidth;
                 if (!animated) {
-                    stage.style.transition = 'none';
-                    stage.style.opacity = '1';
-                    stage.style.transform = 'translate3d(' + x + 'px, 0, 0)';
+                    cancelActiveAnimation();
+                    setStageImmediate(currentPage);
                     return;
                 }
-                isAnimating = true;
+                const fromPage = typeof explicitFromPage === 'number'
+                    ? explicitFromPage
+                    : (direction === 'next' ? Math.max(0, currentPage - 1) : Math.min(totalPages - 1, currentPage + 1));
+
                 if (turnStyle === 'fade') {
-                    stage.style.transition = 'opacity 0.14s ease-out';
-                    stage.style.opacity = '0.12';
-                    setTimeout(() => {
-                        stage.style.transition = 'none';
-                        stage.style.transform = 'translate3d(' + x + 'px, 0, 0)';
-                        requestAnimationFrame(() => {
-                            stage.style.transition = 'opacity 0.22s ease-in';
-                            stage.style.opacity = '1';
-                            setTimeout(() => { isAnimating = false; }, 230);
-                        });
-                    }, 135);
+                    if (fromPage !== currentPage) {
+                        startFadeTurn(fromPage, currentPage);
+                    } else {
+                        setStageImmediate(currentPage);
+                    }
                 } else if (turnStyle === 'curl') {
-                    curlShadow.className = direction === 'prev' ? 'active-prev' : 'active-next';
-                    stage.style.transition = 'transform 0.36s cubic-bezier(0.22, 0.88, 0.32, 1.0), filter 0.36s ease';
-                    stage.style.transform = 'translate3d(' + x + 'px, 0, 0)';
-                    setTimeout(() => {
-                        curlShadow.className = '';
-                        isAnimating = false;
-                    }, 370);
+                    if (fromPage !== currentPage) {
+                        startCurlTurn(fromPage, currentPage, direction || (currentPage > fromPage ? 'next' : 'prev'));
+                    } else {
+                        setStageImmediate(currentPage);
+                    }
                 } else {
                     // Smooth Apple Books spring slide
+                    cancelActiveAnimation();
                     stage.style.transition = 'transform 0.32s cubic-bezier(0.22, 0.84, 0.32, 1.0)';
                     stage.style.transform = 'translate3d(' + x + 'px, 0, 0)';
-                    setTimeout(() => { isAnimating = false; }, 330);
                 }
             }
 
@@ -538,7 +748,6 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             }
 
             function goNext() {
-                if (isAnimating) return;
                 if (turnStyle === 'scroll') {
                     const maxS = viewport.scrollHeight - viewport.clientHeight;
                     if (viewport.scrollTop + 40 >= maxS) {
@@ -549,8 +758,9 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     return;
                 }
                 if (currentPage < totalPages - 1) {
+                    const prev = currentPage;
                     currentPage += 1;
-                    applyPageOffset(true, 'next');
+                    applyPageOffset(true, 'next', prev);
                     reportState();
                 } else {
                     post('chapterEdge', { direction: 'next' });
@@ -558,7 +768,6 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             }
 
             function goPrev() {
-                if (isAnimating) return;
                 if (turnStyle === 'scroll') {
                     if (viewport.scrollTop <= 10) {
                         post('chapterEdge', { direction: 'prev' });
@@ -568,15 +777,59 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     return;
                 }
                 if (currentPage > 0) {
+                    const prev = currentPage;
                     currentPage -= 1;
-                    applyPageOffset(true, 'prev');
+                    applyPageOffset(true, 'prev', prev);
                     reportState();
                 } else {
                     post('chapterEdge', { direction: 'prev' });
                 }
             }
 
-            // Touch swipe & tap-zone gesture handling
+            // Touch swipe & tap-zone gesture handling (distinct physics for Slide, Curl, and Fade)
+            function setupInteractiveDrag(dir) {
+                dragMode = turnStyle;
+                dragDir = dir;
+                const canTurn = (dir === 'next' && currentPage < totalPages - 1) || (dir === 'prev' && currentPage > 0);
+                dragTargetPage = dir === 'next' ? Math.min(totalPages - 1, currentPage + 1) : Math.max(0, currentPage - 1);
+
+                if (dragMode === 'curl' && canTurn) {
+                    cancelActiveAnimation();
+                    ensureCloneSynced();
+                    if (dir === 'next') {
+                        setStageImmediate(dragTargetPage);
+                        turnCloneStage.style.transform = 'translate3d(' + (-currentPage * pageWidth) + 'px, 0, 0)';
+                    } else {
+                        setStageImmediate(currentPage);
+                        turnCloneStage.style.transform = 'translate3d(' + (-dragTargetPage * pageWidth) + 'px, 0, 0)';
+                    }
+                    turnOverlay.style.display = 'block';
+                    void turnCloneContent.offsetWidth;
+                } else if (dragMode === 'fade' && canTurn) {
+                    cancelActiveAnimation();
+                    ensureCloneSynced();
+                    setStageImmediate(dragTargetPage);
+                    turnCloneStage.style.transform = 'translate3d(' + (-currentPage * pageWidth) + 'px, 0, 0)';
+                    curlCrease.style.display = 'none';
+                    curlBackFlap.style.display = 'none';
+                    curlCastShadow.style.display = 'none';
+                    turnPageClip.style.clipPath = 'none';
+                    turnPageClip.style.webkitClipPath = 'none';
+                    turnPageClip.style.opacity = '1';
+                    turnOverlay.style.display = 'block';
+                    void turnCloneContent.offsetWidth;
+                }
+            }
+
+            function abortDragCleanly() {
+                if (!isDraggingHorizontal) return;
+                isDraggingHorizontal = false;
+                dragMode = null;
+                dragDir = null;
+                hideOverlay();
+                setStageImmediate(currentPage);
+            }
+
             viewport.addEventListener('touchstart', function(e) {
                 if (e.touches.length !== 1) return;
                 touchStartX = e.touches[0].clientX;
@@ -584,54 +837,158 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 touchDeltaX = 0;
                 touchStartTime = Date.now();
                 isDraggingHorizontal = false;
+                dragMode = null;
+                dragDir = null;
+                dragProgress = 0;
             }, { passive: true });
 
             viewport.addEventListener('touchmove', function(e) {
                 if (turnStyle === 'scroll' || e.touches.length !== 1) return;
                 const dx = e.touches[0].clientX - touchStartX;
                 const dy = e.touches[0].clientY - touchStartY;
-                if (!isDraggingHorizontal && Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                if (!isDraggingHorizontal && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
                     isDraggingHorizontal = true;
+                    setupInteractiveDrag(dx < 0 ? 'next' : 'prev');
                 }
-                if (isDraggingHorizontal) {
-                    touchDeltaX = dx;
+                if (!isDraggingHorizontal) return;
+
+                touchDeltaX = dx;
+                const desiredDir = dx < 0 ? 'next' : 'prev';
+                if (dragMode !== 'slide' && desiredDir !== dragDir && Math.abs(dx) > 10) {
+                    hideOverlay();
+                    setStageImmediate(currentPage);
+                    setupInteractiveDrag(desiredDir);
+                }
+
+                const canTurn = (dragDir === 'next' && currentPage < totalPages - 1) || (dragDir === 'prev' && currentPage > 0);
+
+                if (dragMode === 'curl' && canTurn) {
+                    if (dragDir === 'next') {
+                        const foldX = Math.max(0, Math.min(pageWidth, pageWidth + dx));
+                        dragProgress = (pageWidth - foldX) / Math.max(1, pageWidth);
+                        renderCurlFrame(foldX);
+                    } else {
+                        const foldX = Math.max(0, Math.min(pageWidth, dx));
+                        dragProgress = foldX / Math.max(1, pageWidth);
+                        renderCurlFrame(foldX);
+                    }
+                } else if (dragMode === 'fade' && canTurn) {
+                    const p = Math.min(1, Math.max(0, Math.abs(dx) / Math.max(1, pageWidth * 0.65)));
+                    dragProgress = p;
+                    turnPageClip.style.opacity = (1 - p).toFixed(3);
+                } else if (dragMode === 'fade' && !canTurn) {
+                    // Subtle calm resistance fade at chapter edge (no horizontal sliding!)
+                    const p = Math.min(0.18, Math.abs(dx) / Math.max(1, pageWidth * 2.2));
+                    stage.style.transition = 'none';
+                    stage.style.opacity = (1 - p).toFixed(3);
+                } else {
+                    // Classic Slide mode (or chapter-edge elastic pull)
                     const base = -currentPage * pageWidth;
-                    const damped = (currentPage === 0 && dx > 0) || (currentPage === totalPages - 1 && dx < 0) ? dx * 0.32 : dx;
+                    const damped = !canTurn ? dx * 0.28 : dx;
                     stage.style.transition = 'none';
                     stage.style.transform = 'translate3d(' + (base + damped) + 'px, 0, 0)';
-                    if (turnStyle === 'curl') {
-                        curlShadow.className = dx < 0 ? 'active-next' : 'active-prev';
-                    }
                 }
             }, { passive: true });
+
+            viewport.addEventListener('touchcancel', abortDragCleanly, { passive: true });
 
             viewport.addEventListener('touchend', function(e) {
                 if (turnStyle !== 'scroll' && isDraggingHorizontal) {
                     const dt = Math.max(1, Date.now() - touchStartTime);
                     const velocity = Math.abs(touchDeltaX) / dt;
-                    curlShadow.className = '';
-                    if (touchDeltaX < -pageWidth * 0.22 || (touchDeltaX < -32 && velocity > 0.35)) {
+                    const wantNext = touchDeltaX < -pageWidth * 0.18 || (touchDeltaX < -28 && velocity > 0.32);
+                    const wantPrev = touchDeltaX > pageWidth * 0.18 || (touchDeltaX > 28 && velocity > 0.32);
+                    const mode = dragMode || turnStyle;
+                    const dir = dragDir;
+                    const targetPage = dragTargetPage;
+                    const curProg = dragProgress;
+
+                    isDraggingHorizontal = false;
+                    dragMode = null;
+                    dragDir = null;
+
+                    if (mode === 'curl') {
+                        const canTurn = (dir === 'next' && currentPage < totalPages - 1) || (dir === 'prev' && currentPage > 0);
+                        if (canTurn && ((dir === 'next' && wantNext) || (dir === 'prev' && wantPrev))) {
+                            const startFold = dir === 'next' ? Math.max(0, pageWidth * (1 - curProg)) : Math.min(pageWidth, pageWidth * curProg);
+                            const endFold = dir === 'next' ? 0 : pageWidth;
+                            currentPage = targetPage;
+                            const dur = Math.max(150, Math.round(320 * (1 - curProg)));
+                            animateValue(startFold, endFold, dur, renderCurlFrame, () => {
+                                setStageImmediate(currentPage);
+                                hideOverlay();
+                            });
+                            reportState();
+                        } else if (canTurn) {
+                            // Spring curled page smoothly back flat
+                            const startFold = dir === 'next' ? Math.max(0, pageWidth * (1 - curProg)) : Math.min(pageWidth, pageWidth * curProg);
+                            const restFold = dir === 'next' ? pageWidth : 0;
+                            animateValue(startFold, restFold, 240, renderCurlFrame, () => {
+                                setStageImmediate(currentPage);
+                                hideOverlay();
+                            });
+                        } else {
+                            setStageImmediate(currentPage);
+                            if (wantNext) post('chapterEdge', { direction: 'next' });
+                            else if (wantPrev) post('chapterEdge', { direction: 'prev' });
+                        }
+                        return;
+                    }
+
+                    if (mode === 'fade') {
+                        const canTurn = (dir === 'next' && currentPage < totalPages - 1) || (dir === 'prev' && currentPage > 0);
+                        if (canTurn && ((dir === 'next' && wantNext) || (dir === 'prev' && wantPrev))) {
+                            currentPage = targetPage;
+                            const startOp = Math.max(0, 1 - curProg);
+                            const dur = Math.max(120, Math.round(250 * startOp));
+                            animateValue(startOp, 0, dur, (op) => {
+                                turnPageClip.style.opacity = op.toFixed(3);
+                            }, () => {
+                                setStageImmediate(currentPage);
+                                hideOverlay();
+                            });
+                            reportState();
+                        } else if (canTurn) {
+                            const startOp = Math.max(0, 1 - curProg);
+                            animateValue(startOp, 1, 200, (op) => {
+                                turnPageClip.style.opacity = op.toFixed(3);
+                            }, () => {
+                                setStageImmediate(currentPage);
+                                hideOverlay();
+                            });
+                        } else {
+                            stage.style.transition = 'opacity 0.18s ease';
+                            stage.style.opacity = '1';
+                            if (wantNext) post('chapterEdge', { direction: 'next' });
+                            else if (wantPrev) post('chapterEdge', { direction: 'prev' });
+                        }
+                        return;
+                    }
+
+                    // Slide mode release
+                    if (wantNext) {
                         if (currentPage < totalPages - 1) {
+                            const prev = currentPage;
                             currentPage += 1;
-                            applyPageOffset(true, 'next');
+                            applyPageOffset(true, 'next', prev);
                             reportState();
                         } else {
-                            applyPageOffset(true, 'next');
+                            applyPageOffset(true, 'next', currentPage);
                             post('chapterEdge', { direction: 'next' });
                         }
-                    } else if (touchDeltaX > pageWidth * 0.22 || (touchDeltaX > 32 && velocity > 0.35)) {
+                    } else if (wantPrev) {
                         if (currentPage > 0) {
+                            const prev = currentPage;
                             currentPage -= 1;
-                            applyPageOffset(true, 'prev');
+                            applyPageOffset(true, 'prev', prev);
                             reportState();
                         } else {
-                            applyPageOffset(true, 'prev');
+                            applyPageOffset(true, 'prev', currentPage);
                             post('chapterEdge', { direction: 'prev' });
                         }
                     } else {
-                        applyPageOffset(true);
+                        applyPageOffset(true, null, currentPage);
                     }
-                    isDraggingHorizontal = false;
                     return;
                 }
 
@@ -731,6 +1088,7 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     reportState();
                 },
                 clearSearchHighlights: function() {
+                    cloneSynced = false;
                     const marks = content.querySelectorAll('mark.folio-search-hit');
                     marks.forEach(m => {
                         const parent = m.parentNode;
@@ -743,6 +1101,7 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 },
                 highlightSearch: function(keyword, targetIndex) {
                     this.clearSearchHighlights();
+                    cloneSynced = false;
                     const q = (keyword || '').trim();
                     if (!q) return 0;
                     const lowerQ = q.toLowerCase();
