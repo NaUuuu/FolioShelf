@@ -339,6 +339,18 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             box-shadow: 0 0 0 4px rgba(235, 130, 56, 0.72), 0 12px 32px rgba(0, 0, 0, 0.22) !important;
             transform: scale(1.015);
         }
+        mark.folio-search-hit {
+            background: rgba(255, 204, 0, 0.36) !important;
+            color: inherit !important;
+            border-radius: 3px;
+            padding: 0 1px;
+        }
+        mark.folio-search-hit.active {
+            background: rgba(255, 149, 0, 0.56) !important;
+            color: inherit !important;
+            box-shadow: 0 0 0 2px rgba(255, 149, 0, 0.85);
+            border-radius: 3px;
+        }
         /* Realistic 3D Page-Curl Shadow Overlay */
         #curl-shadow {
             position: fixed;
@@ -404,7 +416,13 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 }
                 const scrollW = content.scrollWidth;
                 totalPages = Math.max(1, Math.round(scrollW / Math.max(1, pageWidth)));
-                if (preserveRatio) {
+                const activeHit = content.querySelector('mark.folio-search-hit.active');
+                if (activeHit && preserveRatio) {
+                    stage.style.transition = 'none';
+                    stage.style.transform = 'translate3d(0px, 0, 0)';
+                    const rect = activeHit.getBoundingClientRect();
+                    currentPage = Math.min(totalPages - 1, Math.max(0, Math.floor((rect.left + 4) / Math.max(1, pageWidth))));
+                } else if (preserveRatio) {
                     currentPage = Math.min(totalPages - 1, Math.max(0, Math.round(oldRatio * (totalPages - 1))));
                 } else {
                     currentPage = Math.min(totalPages - 1, Math.max(0, currentPage));
@@ -674,6 +692,76 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     target.classList.add('folio-illus-highlight');
                     setTimeout(() => target.classList.remove('folio-illus-highlight'), 1400);
                     reportState();
+                },
+                clearSearchHighlights: function() {
+                    const marks = content.querySelectorAll('mark.folio-search-hit');
+                    marks.forEach(m => {
+                        const parent = m.parentNode;
+                        if (parent) {
+                            while (m.firstChild) parent.insertBefore(m.firstChild, m);
+                            parent.removeChild(m);
+                            parent.normalize();
+                        }
+                    });
+                },
+                highlightSearch: function(keyword, targetIndex) {
+                    this.clearSearchHighlights();
+                    const q = (keyword || '').trim();
+                    if (!q) return 0;
+                    const lowerQ = q.toLowerCase();
+                    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, null);
+                    const textNodes = [];
+                    let node;
+                    while ((node = walker.nextNode())) {
+                        if (node.nodeValue && node.nodeValue.toLowerCase().indexOf(lowerQ) !== -1) {
+                            textNodes.push(node);
+                        }
+                    }
+                    const marks = [];
+                    for (let i = 0; i < textNodes.length; i++) {
+                        const tn = textNodes[i];
+                        const val = tn.nodeValue;
+                        const lowerVal = val.toLowerCase();
+                        let pos = 0;
+                        let idx = lowerVal.indexOf(lowerQ, pos);
+                        if (idx === -1) continue;
+                        const frag = document.createDocumentFragment();
+                        while (idx !== -1) {
+                            if (idx > pos) {
+                                frag.appendChild(document.createTextNode(val.slice(pos, idx)));
+                            }
+                            const mark = document.createElement('mark');
+                            mark.className = 'folio-search-hit';
+                            mark.textContent = val.slice(idx, idx + q.length);
+                            frag.appendChild(mark);
+                            marks.push(mark);
+                            pos = idx + q.length;
+                            idx = lowerVal.indexOf(lowerQ, pos);
+                        }
+                        if (pos < val.length) {
+                            frag.appendChild(document.createTextNode(val.slice(pos)));
+                        }
+                        if (tn.parentNode) {
+                            tn.parentNode.replaceChild(frag, tn);
+                        }
+                    }
+                    if (marks.length > 0 && typeof targetIndex === 'number' && targetIndex >= 0) {
+                        const clampedIdx = Math.min(marks.length - 1, Math.max(0, targetIndex));
+                        const target = marks[clampedIdx];
+                        target.classList.add('active');
+                        if (turnStyle === 'scroll') {
+                            target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        } else {
+                            stage.style.transition = 'none';
+                            stage.style.transform = 'translate3d(0px, 0, 0)';
+                            const rect = target.getBoundingClientRect();
+                            const targetPage = Math.min(totalPages - 1, Math.max(0, Math.floor((rect.left + 4) / Math.max(1, pageWidth))));
+                            currentPage = targetPage;
+                            applyPageOffset(false);
+                        }
+                        reportState();
+                    }
+                    return marks.length;
                 },
                 getSelectedText: function() {
                     const sel = window.getSelection();

@@ -2,9 +2,10 @@ import SwiftUI
 import WebKit
 
 enum ReaderJumpTarget {
-    case page(Int)          // >=0 exact page, -1 means last page of chapter
-    case ratio(Double)      // 0.0 ... 1.0
-    case illustration(Int)  // DOM index of <img> / <image>
+    case page(Int)                                          // >=0 exact page, -1 means last page of chapter
+    case ratio(Double)                                      // 0.0 ... 1.0
+    case illustration(Int)                                  // DOM index of <img> / <image>
+    case searchMatch(keyword: String, occurrenceIndex: Int) // Highlight keyword & jump to exact hit
 }
 
 @MainActor
@@ -20,6 +21,7 @@ final class ReaderBridgeController: ObservableObject {
     private var pendingJump: ReaderJumpTarget?
     private var pendingChapterIndex: Int?
     private var loadedChapterIndex: Int = -1
+    var activeSearchKeyword: String? = nil
 
     var onPageChanged: ((Int, Int, Int, Double, String) -> Void)?
     var onChapterEdge: ((String) -> Void)?
@@ -59,7 +61,16 @@ final class ReaderBridgeController: ObservableObject {
     }
 
     func handleChapterReady() {
+        let hadSearchJump: Bool
+        if case .searchMatch = pendingJump {
+            hadSearchJump = true
+        } else {
+            hadSearchJump = false
+        }
         applyPendingJump()
+        if !hadSearchJump, let kw = activeSearchKeyword, !kw.isEmpty {
+            applyPassiveSearchHighlight(keyword: kw)
+        }
     }
 
     private func applyPendingJump() {
@@ -72,7 +83,32 @@ final class ReaderBridgeController: ObservableObject {
             webView.evaluateJavaScript("window.FolioReader && window.FolioReader.goToRatio(\(r));")
         case .illustration(let domIdx):
             webView.evaluateJavaScript("window.FolioReader && window.FolioReader.jumpToIllustration(\(domIdx));")
+        case .searchMatch(let keyword, let occurrenceIndex):
+            activeSearchKeyword = keyword
+            let escaped = Self.jsStringLiteral(keyword)
+            webView.evaluateJavaScript("window.FolioReader && window.FolioReader.highlightSearch(\(escaped), \(occurrenceIndex));")
         }
+    }
+
+    func applyPassiveSearchHighlight(keyword: String) {
+        activeSearchKeyword = keyword
+        guard let webView else { return }
+        let escaped = Self.jsStringLiteral(keyword)
+        webView.evaluateJavaScript("window.FolioReader && window.FolioReader.highlightSearch(\(escaped), -1);")
+    }
+
+    func clearSearchHighlights() {
+        activeSearchKeyword = nil
+        webView?.evaluateJavaScript("window.FolioReader && window.FolioReader.clearSearchHighlights();")
+    }
+
+    private static func jsStringLiteral(_ raw: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [raw]),
+           let arr = String(data: data, encoding: .utf8),
+           arr.count >= 2 {
+            return String(arr.dropFirst().dropLast())
+        }
+        return "\"\""
     }
 
     func applySettings(_ settings: ReaderSettings, customFontFamily: String? = nil) {

@@ -1,12 +1,60 @@
+import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
+
+// MARK: - Supporting Models for Reader Search & Scrub Return
+
+private struct ScrubReturnAnchor: Equatable {
+    let chapterIndex: Int
+    let pageInChapter: Int
+    let globalProgress: Double
+    let isPDF: Bool
+    var remainingPageTurns: Int
+}
+
+private struct ReaderSearchMatch: Identifiable, Equatable {
+    let id = UUID()
+    let chapterIndex: Int
+    let chapterTitle: String
+    let snippet: String
+    let localRatio: Double
+    let occurrenceIndexInChapter: Int
+}
+
+private enum ReaderSearchHistory {
+    private static let key = "folioshelf.reader_search_history.v1"
+    private static let maxCount = 20
+
+    static func load() -> [String] {
+        UserDefaults.standard.stringArray(forKey: key) ?? []
+    }
+
+    static func save(_ items: [String]) {
+        UserDefaults.standard.set(Array(items.prefix(maxCount)), forKey: key)
+    }
+
+    @discardableResult
+    static func add(_ query: String, to current: [String]) -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return current }
+        var next = current.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        next.insert(trimmed, at: 0)
+        if next.count > maxCount {
+            next = Array(next.prefix(maxCount))
+        }
+        save(next)
+        return next
+    }
+}
 
 /// Full-screen Apple Books-inspired Ebook Reader supporting:
 /// - EPUB / TXT / PDF / CBZ / FB2 / HTML
 /// - 16 curated Chinese & Western fonts (led by 京华老宋体, 霞鹜文楷, 汇文明朝体, 思源宋体, 仓耳今楷, 思源黑体) + custom font import
 /// - 5 Apple Books themes, 4 smooth page-turn animations (Slide / 3D Curl / Fade / Vertical Scroll)
-/// - Illustration markers in TOC titles AND along the progress scrubber with live pop-up illustration thumbnails!
-/// - Live reading telemetry, dynamic status syncing, bookmarks, highlights, in-book search, and End-of-Book Celebration & Recommendations!
+/// - Visual bookmark toggle + page ribbon marker
+/// - Illustration markers in TOC titles AND along the progress scrubber with live pop-up illustration thumbnails + dwell text excerpt preview + post-jump return pill
+/// - Persistent in-book search mode with snippet & in-page keyword highlighting and manageable search history
+/// - Live reading telemetry, dynamic status syncing, and End-of-Book Celebration & Recommendations
 struct BookReaderView: View {
     let record: DownloadRecord
 
@@ -26,11 +74,20 @@ struct BookReaderView: View {
     // HUD & Sheets
     @State private var showHUD: Bool = false
     @State private var showAppearanceSheet: Bool = false
+    @State private var appearanceDetent: PresentationDetent = .height(350)
     @State private var showTOCSheet: Bool = false
     @State private var showSearchSheet: Bool = false
     @State private var showFinishSheet: Bool = false
     @State private var lightboxImage: UIImage?
     @State private var readerToast: String?
+
+    // Persistent In-Book Search Session
+    @State private var searchQuery: String = ""
+    @State private var searchMatches: [ReaderSearchMatch] = []
+    @State private var activeSearchMatchIndex: Int? = nil
+    @State private var isSearchModeActive: Bool = false
+    @State private var isSearchingInBook: Bool = false
+    @State private var searchHistory: [String] = ReaderSearchHistory.load()
 
     // Reading Progress & Telemetry
     @State private var globalProgress: Double = 0
@@ -38,12 +95,20 @@ struct BookReaderView: View {
     @State private var pdfCurrentPage: Int = 0
     @State private var pdfTotalPages: Int = 1
     @State private var pdfJumpTarget: Int? = nil
+    @State private var lastObservedChapterIndex: Int = -1
+    @State private var lastObservedPageIndex: Int = -1
 
-    // Interactive Scrubber & Illustration Thumbnail Popup
+    // Interactive Scrubber, Illustration Thumbnail Popup, Dwell Excerpt Preview & Post-Jump Return Pill
     @State private var isScrubbing: Bool = false
     @State private var scrubProgress: Double = 0
     @State private var hoveredIllustration: BookIllustration? = nil
     @State private var hoveredIllusImage: UIImage? = nil
+    @State private var scrubDwellExcerpt: String? = nil
+    @State private var scrubDwellTask: Task<Void, Never>? = nil
+    @State private var chapterPlainTextCache: [Int: String] = [:]
+    @State private var preScrubAnchor: ScrubReturnAnchor? = nil
+    @State private var scrubReturnAnchor: ScrubReturnAnchor? = nil
+    @State private var ignoreNextPageTurnForReturn: Bool = false
 
     // Session timing
     @State private var sessionStartedAt: Date = Date()
@@ -52,6 +117,31 @@ struct BookReaderView: View {
     @State private var sessionPagesTurned: Int = 0
     @State private var sessionSecondsAccumulated: TimeInterval = 0
     @State private var heartbeatTask: Task<Void, Never>?
+
+    private static let bookmarkRibbonColor = Color(red: 0.88, green: 0.22, blue: 0.24)
+
+    // MARK: - Current Page Bookmark Detection
+
+    private var currentPageBookmark: BookBookmark? {
+        guard let bookmarks = analyticsStore.stats(for: record.bookId)?.bookmarks, !bookmarks.isEmpty else {
+            return nil
+        }
+        let isPDF = parsedBook?.isPDF == true
+        let curChapter = isPDF ? 0 : bridge.currentChapterIndex
+        let curPage = isPDF ? pdfCurrentPage : bridge.currentPage
+
+        if let exact = bookmarks.first(where: { $0.chapterIndex == curChapter && $0.pageInChapter == curPage }) {
+            return exact
+        }
+        if !isPDF {
+            return bookmarks.first(where: { $0.chapterIndex == curChapter && abs($0.progress - globalProgress) <= 0.008 })
+        }
+        return nil
+    }
+
+    private var isCurrentPageBookmarked: Bool {
+        currentPageBookmark != nil
+    }
 
     var body: some View {
         ZStack {
@@ -99,7 +189,10 @@ struct BookReaderView: View {
                             let prog = total > 1 ? Double(page) / Double(total - 1) : 1.0
                             globalProgress = prog
                             currentChapterTitle = "第 \(page + 1) 页 / 共 \(total) 页"
-                            if page != prev { sessionPagesTurned += 1 }
+                            if page != prev {
+                                sessionPagesTurned += 1
+                                handleUserPageTurnCountdown(chapterIndex: 0, pageIndex: page)
+                            }
                             recordLiveTick(chapterIndex: 0, pageInChapter: page, chapterTitle: currentChapterTitle, progress: prog, pageDelta: page != prev ? 1 : 0)
                         },
                         onToggleHUD: {
@@ -124,10 +217,32 @@ struct BookReaderView: View {
                     ambientReadingChrome
                 }
 
+                // Apple Books Page-Level Bookmark Ribbon Marker (always visible on bookmarked pages when HUD is hidden)
+                if isCurrentPageBookmarked && !showHUD {
+                    pageBookmarkRibbonOverlay
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .zIndex(25)
+                }
+
+                // Post-Scrub Return Pill (remains visible for several page turns after a progress-bar jump)
+                if let anchor = scrubReturnAnchor, !isScrubbing {
+                    scrubReturnPillOverlay(anchor: anchor)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .zIndex(35)
+                }
+
+                // Persistent In-Book Search Session Bar (stays active until user explicitly taps "关闭")
+                if isSearchModeActive && !showSearchSheet {
+                    activeSearchModeBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .zIndex(40)
+                }
+
                 // Interactive Apple Books HUD (Top Bar + Bottom Scrubber with Illustration Markers)
                 if showHUD {
                     readerHUDOverlay(book: book)
                         .transition(.opacity)
+                        .zIndex(50)
                 }
             }
 
@@ -144,6 +259,7 @@ struct BookReaderView: View {
                 }
                 .allowsHitTesting(false)
                 .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(80)
             }
 
             // Pinch-to-Zoom Illustration Lightbox
@@ -160,11 +276,18 @@ struct BookReaderView: View {
         .statusBarHidden(!showHUD)
         .preferredColorScheme(settings.theme.isDark ? .dark : .light)
         .sheet(isPresented: $showAppearanceSheet) {
-            ReaderAppearanceSheet(settings: $settings) {
-                settings.save()
-                bridge.applySettings(settings, customFontFamily: customFontCSSIfNeeded(settings.fontId))
-            }
-            .presentationDetents([.medium, .large])
+            ReaderAppearanceSheet(
+                settings: $settings,
+                onLiveChange: {
+                    bridge.applySettings(settings, customFontFamily: customFontCSSIfNeeded(settings.fontId))
+                },
+                onCommitSave: {
+                    settings.save()
+                }
+            )
+            .presentationDetents([.height(350), .medium, .large], selection: $appearanceDetent)
+            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showTOCSheet) {
             if let book = parsedBook {
@@ -203,11 +326,31 @@ struct BookReaderView: View {
         }
         .sheet(isPresented: $showSearchSheet) {
             if let book = parsedBook {
-                ReaderSearchSheet(book: book) { chapterIdx, ratio in
-                    showSearchSheet = false
-                    showHUD = false
-                    bridge.loadChapter(chapterIdx, jump: .ratio(ratio))
-                }
+                ReaderSearchSheet(
+                    book: book,
+                    query: $searchQuery,
+                    matches: $searchMatches,
+                    activeMatchIndex: $activeSearchMatchIndex,
+                    isSearching: $isSearchingInBook,
+                    history: $searchHistory,
+                    onRunSearch: { q in
+                        runBookSearch(query: q, in: book)
+                    },
+                    onSelectMatch: { idx in
+                        selectSearchMatch(at: idx)
+                    },
+                    onDeleteHistoryItem: { item in
+                        searchHistory.removeAll { $0 == item }
+                        ReaderSearchHistory.save(searchHistory)
+                    },
+                    onClearHistory: {
+                        searchHistory.removeAll()
+                        ReaderSearchHistory.save([])
+                    },
+                    onCloseSearchMode: {
+                        exitSearchMode()
+                    }
+                )
                 .presentationDetents([.medium, .large])
             }
         }
@@ -238,6 +381,7 @@ struct BookReaderView: View {
             }
         }
         .onDisappear {
+            scrubDwellTask?.cancel()
             heartbeatTask?.cancel()
             flushSessionHeartbeat(commitSession: true)
         }
@@ -258,6 +402,7 @@ struct BookReaderView: View {
                 Spacer()
             }
             .padding(.horizontal, 22)
+            .padding(.trailing, isCurrentPageBookmarked ? 26 : 0)
             .padding(.top, 12)
 
             Spacer()
@@ -277,6 +422,166 @@ struct BookReaderView: View {
             .padding(.bottom, 10)
         }
         .allowsHitTesting(false)
+    }
+
+    // MARK: - Page-Level Bookmark Ribbon Marker
+
+    private var pageBookmarkRibbonOverlay: some View {
+        VStack {
+            HStack {
+                Spacer()
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(Self.bookmarkRibbonColor)
+                    .shadow(color: Self.bookmarkRibbonColor.opacity(0.32), radius: 4, x: 0, y: 2)
+                    .padding(.trailing, 18)
+                    .padding(.top, 6)
+            }
+            Spacer()
+        }
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - Post-Scrub Floating Return Pill
+
+    private func scrubReturnPillOverlay(anchor: ScrubReturnAnchor) -> some View {
+        let bottomOffset: CGFloat = {
+            if showHUD { return 118 }
+            if isSearchModeActive && !showSearchSheet { return 86 }
+            return 34
+        }()
+        return VStack {
+            Spacer()
+            HStack {
+                HStack(spacing: 6) {
+                    Button {
+                        FolioHaptics.medium()
+                        returnToPreScrubPosition(anchor)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.caption.weight(.bold))
+                            Text("返回拖动前（\(Int((anchor.globalProgress * 100).rounded()))%）")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        FolioHaptics.light()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            scrubReturnAnchor = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("隐藏返回按钮")
+                }
+                .padding(.leading, 13)
+                .padding(.trailing, 9)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule()
+                .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
+
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, bottomOffset)
+        }
+    }
+
+    // MARK: - Persistent In-Book Search Session Bar
+
+    private var activeSearchModeBar: some View {
+        let total = searchMatches.count
+        let currentDisplay = (activeSearchMatchIndex ?? 0) + 1
+        return VStack {
+            Spacer()
+            HStack(spacing: 10) {
+                Button {
+                    FolioHaptics.light()
+                    showSearchSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.backward")
+                            .font(.caption.weight(.bold))
+                        Text("搜索")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(FolioTheme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(FolioTheme.accent.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("「\(searchQuery)」")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if total > 0 {
+                        Text("第 \(currentDisplay) / \(total) 处匹配")
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if total > 1 {
+                    HStack(spacing: 4) {
+                        Button {
+                            FolioHaptics.selection()
+                            stepSearchMatch(delta: -1)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 30, height: 30)
+                                .background(Circle().fill(Color.secondary.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            FolioHaptics.selection()
+                            stepSearchMatch(delta: 1)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 30, height: 30)
+                                .background(Circle().fill(Color.secondary.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Button {
+                    FolioHaptics.light()
+                    exitSearchMode()
+                } label: {
+                    Text("关闭")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .liquidGlassCard(cornerRadius: 22, padding: 0)
+            .padding(.horizontal, 16)
+            .padding(.bottom, showHUD ? 116 : 26)
+        }
     }
 
     // MARK: - Apple Books Liquid Glass HUD Overlay
@@ -317,7 +622,7 @@ struct BookReaderView: View {
                     } label: {
                         Image(systemName: "magnifyingglass")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isSearchModeActive ? FolioTheme.accent : .primary)
                             .frame(width: 36, height: 36)
                             .liquidGlassCapsule()
                     }
@@ -326,9 +631,30 @@ struct BookReaderView: View {
 
                 Button {
                     FolioHaptics.light()
-                    addBookmarkOrHighlight()
+                    toggleBookmarkOrAddHighlight()
                 } label: {
-                    Image(systemName: "bookmark")
+                    Image(systemName: isCurrentPageBookmarked ? "bookmark.fill" : "bookmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isCurrentPageBookmarked ? Self.bookmarkRibbonColor : .primary)
+                        .frame(width: 36, height: 36)
+                        .liquidGlassCapsule()
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isCurrentPageBookmarked ? Self.bookmarkRibbonColor.opacity(0.45) : Color.clear,
+                                    lineWidth: 1.2
+                                )
+                        )
+                        .animation(.spring(response: 0.25, dampingFraction: 0.72), value: isCurrentPageBookmarked)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCurrentPageBookmarked ? "取消本页书签" : "添加本页书签")
+
+                Button {
+                    FolioHaptics.light()
+                    showTOCSheet = true
+                } label: {
+                    Image(systemName: "list.bullet")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
                         .frame(width: 36, height: 36)
@@ -338,26 +664,7 @@ struct BookReaderView: View {
 
                 Button {
                     FolioHaptics.light()
-                    showTOCSheet = true
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "list.bullet")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
-                            .liquidGlassCapsule()
-                        if !book.allIllustrations.isEmpty {
-                            Circle()
-                                .fill(FolioTheme.accent)
-                                .frame(width: 7, height: 7)
-                                .offset(x: -2, y: 2)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    FolioHaptics.light()
+                    appearanceDetent = .height(350)
                     showAppearanceSheet = true
                 } label: {
                     Text("Aa")
@@ -375,12 +682,11 @@ struct BookReaderView: View {
 
             Spacer()
 
-            // Bottom Interactive Progress Scrubber + Illustration Thumbnail Pop-Up
+            // Bottom Interactive Progress Scrubber + Illustration Thumbnail & Dwell Text Preview Pop-Up
             VStack(spacing: 12) {
-                // Floating Illustration Thumbnail Popup when scrubbing near an illustration marker!
                 if isScrubbing {
                     scrubPreviewPopup(book: book)
-                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
 
                 VStack(spacing: 10) {
@@ -402,20 +708,47 @@ struct BookReaderView: View {
                             progress: isScrubbing ? scrubProgress : globalProgress,
                             illustrations: book.allIllustrations,
                             onScrubChanged: { newProgress, snappedIllus in
+                                if !isScrubbing {
+                                    preScrubAnchor = ScrubReturnAnchor(
+                                        chapterIndex: book.isPDF ? 0 : bridge.currentChapterIndex,
+                                        pageInChapter: book.isPDF ? pdfCurrentPage : bridge.currentPage,
+                                        globalProgress: globalProgress,
+                                        isPDF: book.isPDF,
+                                        remainingPageTurns: 4
+                                    )
+                                }
                                 isScrubbing = true
                                 scrubProgress = newProgress
+
                                 if snappedIllus?.id != hoveredIllustration?.id {
                                     hoveredIllustration = snappedIllus
                                     if let illus = snappedIllus {
                                         FolioHaptics.selection()
                                         hoveredIllusImage = UIImage(contentsOfFile: illus.imageURL.path)
+                                        scrubDwellTask?.cancel()
+                                        scrubDwellExcerpt = nil
                                     } else {
                                         hoveredIllusImage = nil
                                     }
                                 }
+
+                                if snappedIllus == nil {
+                                    scheduleScrubDwellPreview(for: newProgress, in: book)
+                                }
                             },
                             onScrubEnded: { finalProgress, snappedIllus in
+                                scrubDwellTask?.cancel()
+                                scrubDwellExcerpt = nil
                                 isScrubbing = false
+
+                                if let anchor = preScrubAnchor, abs(finalProgress - anchor.globalProgress) >= 0.012 {
+                                    ignoreNextPageTurnForReturn = true
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
+                                        scrubReturnAnchor = anchor
+                                    }
+                                }
+                                preScrubAnchor = nil
+
                                 if let illus = snappedIllus {
                                     jumpToIllustration(illus)
                                 } else {
@@ -445,9 +778,10 @@ struct BookReaderView: View {
                                 Image(systemName: "diamond.fill")
                                     .font(.system(size: 7))
                                     .foregroundStyle(.orange)
-                                Text("含 \(book.allIllustrations.count) 处插画标记 · 拖动可预览")
+                                Text("含 \(book.allIllustrations.count) 处插画标记 · 拖动停顿可预览内容")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                         } else {
                             Text(currentChapterTitle)
@@ -499,18 +833,245 @@ struct BookReaderView: View {
             .padding(.horizontal, 36)
         } else {
             let previewTitle = chapterTitle(forProgress: scrubProgress, in: book)
-            VStack(spacing: 2) {
-                Text(previewTitle)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                Text("\(Int((scrubProgress * 100).rounded()))%")
-                    .font(.caption2.weight(.bold).monospacedDigit())
-                    .foregroundStyle(FolioTheme.accent)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(previewTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text("\(Int((scrubProgress * 100).rounded()))%")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(FolioTheme.accent)
+                }
+
+                if let excerpt = scrubDwellExcerpt, !excerpt.isEmpty {
+                    Divider()
+                    Text(excerpt)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(3)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .transition(.opacity)
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .liquidGlassCapsule()
+            .frame(maxWidth: scrubDwellExcerpt != nil ? 290 : 220, alignment: .leading)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 10)
+            .liquidGlassCard(cornerRadius: 18, padding: 0)
+            .animation(.easeOut(duration: 0.16), value: scrubDwellExcerpt)
         }
+    }
+
+    // MARK: - Scrubber Dwell Preview & Return Logic
+
+    private func scheduleScrubDwellPreview(for progress: Double, in book: ParsedBook) {
+        scrubDwellTask?.cancel()
+        scrubDwellExcerpt = nil
+
+        scrubDwellTask = Task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, isScrubbing, hoveredIllustration == nil else { return }
+
+            if book.isPDF, let pdfURL = book.pdfURL {
+                let pageIdx = Int((progress * Double(max(1, pdfTotalPages - 1))).rounded())
+                let snippet = await Task.detached(priority: .userInitiated) {
+                    guard let doc = PDFDocument(url: pdfURL),
+                          let raw = doc.page(at: pageIdx)?.string else { return "" }
+                    let cleaned = raw
+                        .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty { return "" }
+                    return cleaned.count > 84 ? String(cleaned.prefix(84)) + "…" : cleaned
+                }.value
+                guard !Task.isCancelled, isScrubbing else { return }
+                if !snippet.isEmpty {
+                    scrubDwellExcerpt = snippet
+                }
+                return
+            }
+
+            guard let targetChapter = book.chapters.first(where: { progress >= $0.startGlobalProgress && progress <= $0.endGlobalProgress })
+                    ?? (progress >= 1.0 ? book.chapters.last : book.chapters.first) else {
+                return
+            }
+            let span = max(0.0001, targetChapter.endGlobalProgress - targetChapter.startGlobalProgress)
+            let localRatio = min(1.0, max(0.0, (progress - targetChapter.startGlobalProgress) / span))
+
+            let plainText: String
+            if let cached = chapterPlainTextCache[targetChapter.index] {
+                plainText = cached
+            } else {
+                let fileURL = targetChapter.fileURL
+                let extracted = await Task.detached(priority: .userInitiated) {
+                    let raw = (try? String(contentsOf: fileURL, encoding: .utf8))
+                        ?? (try? String(contentsOf: fileURL, encoding: .isoLatin1))
+                        ?? ""
+                    let body = Self.extractBodyText(from: raw)
+                    return EbookParser.stripTagsQuick(body)
+                }.value
+                guard !Task.isCancelled else { return }
+                chapterPlainTextCache[targetChapter.index] = extracted
+                plainText = extracted
+            }
+
+            guard !Task.isCancelled, isScrubbing, !plainText.isEmpty else { return }
+            let excerpt = Self.excerptAround(ratio: localRatio, in: plainText, maxLength: 82)
+            if !excerpt.isEmpty {
+                scrubDwellExcerpt = excerpt
+            }
+        }
+    }
+
+    private func returnToPreScrubPosition(_ anchor: ScrubReturnAnchor) {
+        ignoreNextPageTurnForReturn = true
+        withAnimation(.easeOut(duration: 0.2)) {
+            scrubReturnAnchor = nil
+        }
+        if anchor.isPDF {
+            pdfJumpTarget = anchor.pageInChapter
+        } else {
+            bridge.loadChapter(anchor.chapterIndex, jump: .page(anchor.pageInChapter))
+        }
+        showToast("已回到拖动前的位置")
+    }
+
+    private func handleUserPageTurnCountdown(chapterIndex: Int, pageIndex: Int) {
+        let locationChanged = (chapterIndex != lastObservedChapterIndex || pageIndex != lastObservedPageIndex)
+        lastObservedChapterIndex = chapterIndex
+        lastObservedPageIndex = pageIndex
+        guard locationChanged else { return }
+
+        if ignoreNextPageTurnForReturn {
+            ignoreNextPageTurnForReturn = false
+            return
+        }
+        guard var anchor = scrubReturnAnchor else { return }
+        anchor.remainingPageTurns -= 1
+        if anchor.remainingPageTurns <= 0 {
+            withAnimation(.easeOut(duration: 0.25)) {
+                scrubReturnAnchor = nil
+            }
+        } else {
+            scrubReturnAnchor = anchor
+        }
+    }
+
+    nonisolated private static func extractBodyText(from html: String) -> String {
+        if let regex = try? NSRegularExpression(pattern: #"<body\b[^>]*>(.*)</body>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+            let ns = html as NSString
+            if let m = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 {
+                return ns.substring(with: m.range(at: 1))
+            }
+        }
+        return html
+    }
+
+    nonisolated private static func excerptAround(ratio: Double, in plain: String, maxLength: Int) -> String {
+        let count = plain.count
+        guard count > 0 else { return "" }
+        let startOffset = min(max(0, Int(Double(max(0, count - maxLength)) * ratio)), max(0, count - 1))
+        let startIdx = plain.index(plain.startIndex, offsetBy: startOffset, limitedBy: plain.endIndex) ?? plain.startIndex
+        let endIdx = plain.index(startIdx, offsetBy: maxLength, limitedBy: plain.endIndex) ?? plain.endIndex
+        let slice = String(plain[startIdx..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !slice.isEmpty else { return "" }
+        let prefix = startOffset > 0 ? "…" : ""
+        let suffix = endIdx < plain.endIndex ? "…" : ""
+        return prefix + slice + suffix
+    }
+
+    // MARK: - In-Book Search Logic (Persistent Session + Exact Match Highlighting)
+
+    private func runBookSearch(query raw: String, in book: ParsedBook) {
+        let needle = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else {
+            searchMatches = []
+            return
+        }
+        searchQuery = needle
+        searchHistory = ReaderSearchHistory.add(needle, to: searchHistory)
+        isSearchingInBook = true
+        activeSearchMatchIndex = nil
+
+        let chapters = book.chapters
+        Task.detached(priority: .userInitiated) {
+            var found: [ReaderSearchMatch] = []
+            let lowerNeedle = needle.lowercased()
+
+            for ch in chapters {
+                guard let html = (try? String(contentsOf: ch.fileURL, encoding: .utf8))
+                        ?? (try? String(contentsOf: ch.fileURL, encoding: .isoLatin1)) else {
+                    continue
+                }
+                let bodyHTML = Self.extractBodyText(from: html)
+                let plain = EbookParser.stripTagsQuick(bodyHTML)
+                let lowerPlain = plain.lowercased()
+                var searchStart = lowerPlain.startIndex
+                var occurrenceInChapter = 0
+
+                while occurrenceInChapter < 12,
+                      let range = lowerPlain.range(of: lowerNeedle, range: searchStart..<lowerPlain.endIndex) {
+                    let dist = lowerPlain.distance(from: lowerPlain.startIndex, to: range.lowerBound)
+                    let ratio = Double(dist) / Double(max(1, lowerPlain.count))
+                    let snipStart = plain.index(plain.startIndex, offsetBy: max(0, dist - 22), limitedBy: plain.endIndex) ?? plain.startIndex
+                    let snipEnd = plain.index(plain.startIndex, offsetBy: min(plain.count, dist + needle.count + 46), limitedBy: plain.endIndex) ?? plain.endIndex
+                    let prefix = snipStart > plain.startIndex ? "…" : ""
+                    let suffix = snipEnd < plain.endIndex ? "…" : ""
+                    let snippet = prefix + String(plain[snipStart..<snipEnd]) + suffix
+
+                    found.append(
+                        ReaderSearchMatch(
+                            chapterIndex: ch.index,
+                            chapterTitle: ch.title,
+                            snippet: snippet,
+                            localRatio: ratio,
+                            occurrenceIndexInChapter: occurrenceInChapter
+                        )
+                    )
+                    occurrenceInChapter += 1
+                    searchStart = range.upperBound
+                    if found.count >= 120 { break }
+                }
+                if found.count >= 120 { break }
+            }
+
+            let results = found
+            await MainActor.run {
+                searchMatches = results
+                isSearchingInBook = false
+            }
+        }
+    }
+
+    private func selectSearchMatch(at index: Int) {
+        guard index >= 0 && index < searchMatches.count else { return }
+        let match = searchMatches[index]
+        let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return }
+
+        activeSearchMatchIndex = index
+        isSearchModeActive = true
+        showSearchSheet = false
+        showHUD = false
+        bridge.loadChapter(
+            match.chapterIndex,
+            jump: .searchMatch(keyword: needle, occurrenceIndex: match.occurrenceIndexInChapter)
+        )
+    }
+
+    private func stepSearchMatch(delta: Int) {
+        guard !searchMatches.isEmpty else { return }
+        let cur = activeSearchMatchIndex ?? 0
+        let next = (cur + delta + searchMatches.count) % searchMatches.count
+        selectSearchMatch(at: next)
+    }
+
+    private func exitSearchMode() {
+        isSearchModeActive = false
+        activeSearchMatchIndex = nil
+        showSearchSheet = false
+        bridge.clearSearchHighlights()
     }
 
     // MARK: - Book Loading & Navigation Logic
@@ -553,6 +1114,8 @@ struct BookReaderView: View {
                 setupBridgeCallbacks(book: parsed)
                 let startChapter = min(max(0, saved?.currentChapterIndex ?? 0), max(0, parsed.chapters.count - 1))
                 let startPage = max(0, saved?.currentPageInChapter ?? 0)
+                lastObservedChapterIndex = startChapter
+                lastObservedPageIndex = startPage
                 currentChapterTitle = parsed.chapters[startChapter].title
                 // Brief yield so WKWebView finishes makeUIView before first load
                 try? await Task.sleep(nanoseconds: 80_000_000)
@@ -581,6 +1144,7 @@ struct BookReaderView: View {
             let prog = min(1.0, max(0.0, ch.startGlobalProgress + ratio * span))
             globalProgress = prog
             sessionPagesTurned += 1
+            handleUserPageTurnCountdown(chapterIndex: chapterIdx, pageIndex: page)
             recordLiveTick(chapterIndex: chapterIdx, pageInChapter: page, chapterTitle: ch.title, progress: prog, pageDelta: 1)
         }
 
@@ -672,7 +1236,7 @@ struct BookReaderView: View {
         return nil
     }
 
-    private func addBookmarkOrHighlight() {
+    private func toggleBookmarkOrAddHighlight() {
         Task {
             let selected = await bridge.fetchSelectedText()
             if !selected.isEmpty {
@@ -685,6 +1249,10 @@ struct BookReaderView: View {
                 )
                 FolioHaptics.success()
                 showToast("已保存划线标注")
+            } else if let existing = currentPageBookmark {
+                analyticsStore.removeBookmark(bookId: record.bookId, bookmarkId: existing.id)
+                FolioHaptics.light()
+                showToast("已取消本页书签")
             } else {
                 let page = parsedBook?.isPDF == true ? pdfCurrentPage : bridge.currentPage
                 let excerpt = bridge.currentExcerpt.isEmpty ? currentChapterTitle : bridge.currentExcerpt
@@ -697,7 +1265,7 @@ struct BookReaderView: View {
                     excerpt: excerpt
                 )
                 FolioHaptics.success()
-                showToast("已添加书签")
+                showToast("已添加本页书签")
             }
         }
     }
@@ -871,34 +1439,299 @@ private struct IllustrationProgressScrubber: View {
     }
 }
 
-// MARK: - Apple Books `Aa` Appearance & Font Picker Sheet
+// MARK: - Zero-Lag Apple Books `Aa` Appearance & Top-First Font Picker Sheet
 
 private struct ReaderAppearanceSheet: View {
     @Binding var settings: ReaderSettings
-    let onChanged: () -> Void
+    let onLiveChange: () -> Void
+    let onCommitSave: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var screenBrightness: Double = Double(UIScreen.main.brightness)
     @State private var customFontNames: [String] = []
     @State private var showFontImporter: Bool = false
+    @State private var selectedFontGroup: Int = 0
 
-    private var bundledChineseFonts: [ReaderFontOption] {
+    private static let bundledChineseFonts: [ReaderFontOption] =
         ReaderFontOption.catalog.filter { $0.bundledFileName != nil }
-    }
-
-    private var systemChineseFonts: [ReaderFontOption] {
+    private static let systemChineseFonts: [ReaderFontOption] =
         ReaderFontOption.catalog.filter { $0.bundledFileName == nil && $0.isChinesePrimary }
+    private static let westernFonts: [ReaderFontOption] =
+        ReaderFontOption.catalog.filter { !$0.isChinesePrimary }
+
+    private var sectionBackground: Color {
+        Color(uiColor: .secondarySystemGroupedBackground)
     }
 
-    private var westernFonts: [ReaderFontOption] {
-        ReaderFontOption.catalog.filter { !$0.isChinesePrimary }
+    private var activeFonts: [ReaderFontOption] {
+        switch selectedFontGroup {
+        case 0: return Self.bundledChineseFonts
+        case 1: return Self.systemChineseFonts
+        default: return Self.westernFonts
+        }
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // Brightness
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    // 1. TOP SECTION: Font Size + Live Font Selector (Positioned at the very top for instant live preview!)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 10) {
+                            Text("字号 \(Int(settings.fontSize))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 54, alignment: .leading)
+
+                            Button {
+                                FolioHaptics.light()
+                                settings.fontSize = max(13, settings.fontSize - 1)
+                                onLiveChange()
+                                onCommitSave()
+                            } label: {
+                                Text("A-")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                FolioHaptics.light()
+                                settings.fontSize = min(32, settings.fontSize + 1)
+                                onLiveChange()
+                                onCommitSave()
+                            } label: {
+                                Text("A+")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showFontImporter = true
+                            } label: {
+                                Image(systemName: "plus.circle")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(FolioTheme.accent)
+                                    .frame(width: 34, height: 34)
+                                    .background(Circle().fill(FolioTheme.accent.opacity(0.12)))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("导入自定义字体")
+                        }
+
+                        // Compact font category pills
+                        HStack(spacing: 6) {
+                            fontGroupPill(title: "精选中文", index: 0)
+                            fontGroupPill(title: "系统中文", index: 1)
+                            fontGroupPill(title: "经典西文", index: 2)
+                            if !customFontNames.isEmpty {
+                                fontGroupPill(title: "自定义(\(customFontNames.count))", index: 3)
+                            }
+                            Spacer(minLength: 0)
+                        }
+
+                        // Lightweight horizontal font strip so you can preview every font while reading the upper half of the screen
+                        if selectedFontGroup == 3 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(customFontNames, id: \.self) { name in
+                                        let selected = settings.fontId == name
+                                        Button {
+                                            FolioHaptics.selection()
+                                            settings.fontId = name
+                                            onLiveChange()
+                                            onCommitSave()
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(name)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(selected ? .white : .primary)
+                                                    .lineLimit(1)
+                                                Text("自定义导入")
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .fill(selected ? FolioTheme.accent : Color.secondary.opacity(0.11))
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(activeFonts) { font in
+                                        let selected = settings.fontId == font.id
+                                        Button {
+                                            FolioHaptics.selection()
+                                            settings.fontId = font.id
+                                            onLiveChange()
+                                            onCommitSave()
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(font.displayName)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(selected ? .white : .primary)
+                                                    .lineLimit(1)
+                                                Text(font.subtitle)
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .fill(selected ? FolioTheme.accent : Color.secondary.opacity(0.11))
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
+
+                    // 2. 5 Apple Books Themes
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("阅读主题")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 9) {
+                            ForEach(ReaderTheme.allCases) { theme in
+                                let selected = settings.theme == theme
+                                Button {
+                                    FolioHaptics.selection()
+                                    settings.theme = theme
+                                    onLiveChange()
+                                    onCommitSave()
+                                } label: {
+                                    VStack(spacing: 5) {
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .fill(theme.backgroundColor)
+                                            .frame(height: 40)
+                                            .overlay(
+                                                Text("永")
+                                                    .font(.system(.headline, design: .serif, weight: .semibold))
+                                                    .foregroundStyle(theme.textColor)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                    .strokeBorder(selected ? FolioTheme.accent : Color.secondary.opacity(0.28), lineWidth: selected ? 2.2 : 0.8)
+                                            )
+                                        Text(theme.title)
+                                            .font(.caption2.weight(selected ? .bold : .medium))
+                                            .foregroundStyle(selected ? FolioTheme.accent : .secondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
+
+                    // 3. Page-Turn Animation Style
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("翻页动效")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            ForEach(PageTurnStyle.allCases) { style in
+                                let selected = settings.pageTurnStyle == style
+                                Button {
+                                    FolioHaptics.selection()
+                                    settings.pageTurnStyle = style
+                                    onLiveChange()
+                                    onCommitSave()
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: style.systemImage)
+                                            .font(.caption)
+                                        Text(style.title)
+                                            .font(.caption2.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(selected ? FolioTheme.accent : Color.secondary.opacity(0.11))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
+
+                    // 4. Typography Fine-Tuning
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("排版微调")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        HStack {
+                            Text("行距 \(String(format: "%.2f", settings.lineHeight))")
+                                .font(.caption.weight(.medium))
+                                .frame(width: 66, alignment: .leading)
+                            Slider(value: $settings.lineHeight, in: 1.3...2.4, step: 0.05) { editing in
+                                if !editing { onCommitSave() }
+                            }
+                            .tint(FolioTheme.accent)
+                            .onChange(of: settings.lineHeight) { _, _ in onLiveChange() }
+                        }
+
+                        HStack {
+                            Text("边距 \(Int(settings.horizontalMargin))")
+                                .font(.caption.weight(.medium))
+                                .frame(width: 66, alignment: .leading)
+                            Slider(value: $settings.horizontalMargin, in: 12...38, step: 2) { editing in
+                                if !editing { onCommitSave() }
+                            }
+                            .tint(FolioTheme.accent)
+                            .onChange(of: settings.horizontalMargin) { _, _ in onLiveChange() }
+                        }
+
+                        Picker("对齐", selection: $settings.textAlignment) {
+                            ForEach(ReaderTextAlignment.allCases) { a in
+                                Text(a.title).tag(a)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: settings.textAlignment) { _, _ in
+                            onLiveChange()
+                            onCommitSave()
+                        }
+
+                        Toggle("首行缩进两格", isOn: $settings.enableFirstLineIndent)
+                            .font(.caption.weight(.medium))
+                            .tint(FolioTheme.accent)
+                            .onChange(of: settings.enableFirstLineIndent) { _, _ in
+                                onLiveChange()
+                                onCommitSave()
+                            }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
+
+                    // 5. Screen Brightness
                     VStack(alignment: .leading, spacing: 8) {
                         Text("屏幕亮度")
                             .font(.caption.weight(.semibold))
@@ -915,205 +1748,23 @@ private struct ReaderAppearanceSheet: View {
                                 .foregroundStyle(.orange)
                         }
                     }
-                    .liquidGlassCard(cornerRadius: 20, padding: 14)
-
-                    // 5 Apple Books Themes
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("阅读主题")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 10) {
-                            ForEach(ReaderTheme.allCases) { theme in
-                                let selected = settings.theme == theme
-                                Button {
-                                    FolioHaptics.selection()
-                                    settings.theme = theme
-                                    onChanged()
-                                } label: {
-                                    VStack(spacing: 6) {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(theme.backgroundColor)
-                                            .frame(height: 44)
-                                            .overlay(
-                                                Text("永")
-                                                    .font(.system(.headline, design: .serif, weight: .semibold))
-                                                    .foregroundStyle(theme.textColor)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .strokeBorder(selected ? FolioTheme.accent : Color.secondary.opacity(0.25), lineWidth: selected ? 2.2 : 0.8)
-                                            )
-                                        Text(theme.title)
-                                            .font(.caption2.weight(selected ? .bold : .medium))
-                                            .foregroundStyle(selected ? FolioTheme.accent : .secondary)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .liquidGlassCard(cornerRadius: 20, padding: 14)
-
-                    // Page-Turn Animation Style
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("翻页动效")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            ForEach(PageTurnStyle.allCases) { style in
-                                let selected = settings.pageTurnStyle == style
-                                Button {
-                                    FolioHaptics.selection()
-                                    settings.pageTurnStyle = style
-                                    onChanged()
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        Image(systemName: style.systemImage)
-                                            .font(.caption)
-                                        Text(style.title)
-                                            .font(.caption2.weight(.semibold))
-                                            .lineLimit(1)
-                                    }
-                                    .foregroundStyle(selected ? .white : .primary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 9)
-                                    .liquidGlassCapsule(isSelected: selected)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .liquidGlassCard(cornerRadius: 20, padding: 14)
-
-                    // Font Size, Line Spacing, Margin, Alignment
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("排版微调")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-
-                        HStack {
-                            Text("字号 \(Int(settings.fontSize))")
-                                .font(.caption.weight(.medium))
-                                .frame(width: 64, alignment: .leading)
-                            Button {
-                                settings.fontSize = max(13, settings.fontSize - 1)
-                                onChanged()
-                            } label: {
-                                Text("A-")
-                                    .font(.subheadline.weight(.bold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-                                    .liquidGlassCapsule()
-                            }
-                            .buttonStyle(.plain)
-                            Button {
-                                settings.fontSize = min(32, settings.fontSize + 1)
-                                onChanged()
-                            } label: {
-                                Text("A+")
-                                    .font(.subheadline.weight(.bold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-                                    .liquidGlassCapsule()
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        HStack {
-                            Text("行距 \(String(format: "%.2f", settings.lineHeight))")
-                                .font(.caption.weight(.medium))
-                                .frame(width: 68, alignment: .leading)
-                            Slider(value: $settings.lineHeight, in: 1.3...2.4, step: 0.05)
-                                .tint(FolioTheme.accent)
-                                .onChange(of: settings.lineHeight) { _, _ in onChanged() }
-                        }
-
-                        HStack {
-                            Text("边距 \(Int(settings.horizontalMargin))")
-                                .font(.caption.weight(.medium))
-                                .frame(width: 68, alignment: .leading)
-                            Slider(value: $settings.horizontalMargin, in: 12...38, step: 2)
-                                .tint(FolioTheme.accent)
-                                .onChange(of: settings.horizontalMargin) { _, _ in onChanged() }
-                        }
-
-                        HStack {
-                            Picker("对齐", selection: $settings.textAlignment) {
-                                ForEach(ReaderTextAlignment.allCases) { a in
-                                    Text(a.title).tag(a)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .onChange(of: settings.textAlignment) { _, _ in onChanged() }
-                        }
-
-                        Toggle("首行缩进两格", isOn: $settings.enableFirstLineIndent)
-                            .font(.caption.weight(.medium))
-                            .tint(FolioTheme.accent)
-                            .onChange(of: settings.enableFirstLineIndent) { _, _ in onChanged() }
-                    }
-                    .liquidGlassCard(cornerRadius: 20, padding: 14)
-
-                    // Rich Chinese & Western Font Catalog
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Text("精选字体（内置离线可用）")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                showFontImporter = true
-                            } label: {
-                                Label("导入字体", systemImage: "plus.circle")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(FolioTheme.accent)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        fontGrid(title: "特色中文出版字体", fonts: bundledChineseFonts)
-                        fontGrid(title: "系统原生中文字体", fonts: systemChineseFonts)
-                        fontGrid(title: "经典西文衬线", fonts: westernFonts)
-
-                        if !customFontNames.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("已导入自定义字体")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                                    ForEach(customFontNames, id: \.self) { name in
-                                        let selected = settings.fontId == name
-                                        Button {
-                                            FolioHaptics.selection()
-                                            settings.fontId = name
-                                            onChanged()
-                                        } label: {
-                                            Text(name)
-                                                .font(.caption.weight(.semibold))
-                                                .lineLimit(1)
-                                                .foregroundStyle(selected ? .white : .primary)
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 10)
-                                                .padding(.horizontal, 8)
-                                                .liquidGlassCapsule(isSelected: selected)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .liquidGlassCard(cornerRadius: 20, padding: 14)
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
             }
-            .navigationTitle("主题与字体")
+            .scrollIndicators(.hidden)
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("字体与主题")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                        .fontWeight(.semibold)
+                    Button("完成") {
+                        onCommitSave()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
                 }
             }
             .fileImporter(
@@ -1127,44 +1778,41 @@ private struct ReaderAppearanceSheet: View {
             }
             .onAppear {
                 loadCustomFontNames()
+                syncSelectedFontGroup()
+            }
+            .onDisappear {
+                onCommitSave()
             }
         }
     }
 
-    private func fontGrid(title: String, fonts: [ReaderFontOption]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func fontGroupPill(title: String, index: Int) -> some View {
+        let active = selectedFontGroup == index
+        return Button {
+            FolioHaptics.selection()
+            selectedFontGroup = index
+        } label: {
             Text(title)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                ForEach(fonts) { font in
-                    let selected = settings.fontId == font.id
-                    Button {
-                        FolioHaptics.selection()
-                        settings.fontId = font.id
-                        onChanged()
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(font.displayName)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(selected ? .white : .primary)
-                                .lineLimit(1)
-                            Text(font.subtitle)
-                                .font(.system(size: 10))
-                                .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .fill(selected ? FolioTheme.accent : Color.secondary.opacity(0.10))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+                .foregroundStyle(active ? .white : .secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(active ? FolioTheme.accent : Color.secondary.opacity(0.12))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func syncSelectedFontGroup() {
+        if Self.bundledChineseFonts.contains(where: { $0.id == settings.fontId }) {
+            selectedFontGroup = 0
+        } else if Self.systemChineseFonts.contains(where: { $0.id == settings.fontId }) {
+            selectedFontGroup = 1
+        } else if Self.westernFonts.contains(where: { $0.id == settings.fontId }) {
+            selectedFontGroup = 2
+        } else if customFontNames.contains(settings.fontId) {
+            selectedFontGroup = 3
         }
     }
 
@@ -1186,7 +1834,9 @@ private struct ReaderAppearanceSheet: View {
         if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
             loadCustomFontNames()
             settings.fontId = dest.deletingPathExtension().lastPathComponent
-            onChanged()
+            selectedFontGroup = 3
+            onLiveChange()
+            onCommitSave()
         }
     }
 }
@@ -1293,7 +1943,10 @@ private struct ReaderTOCSheet: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         .padding(10)
-                                        .liquidGlassCard(cornerRadius: 16, padding: 0)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                                        )
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -1375,38 +2028,41 @@ private struct ReaderTOCSheet: View {
     }
 }
 
-// MARK: - In-Book Full-Text Search Sheet
-
-private struct ReaderSearchMatch: Identifiable {
-    let id = UUID()
-    let chapterIndex: Int
-    let chapterTitle: String
-    let snippet: String
-    let localRatio: Double
-}
+// MARK: - Persistent In-Book Full-Text Search Sheet (With Highlighting & History)
 
 private struct ReaderSearchSheet: View {
     let book: ParsedBook
-    let onSelectMatch: (Int, Double) -> Void
+    @Binding var query: String
+    @Binding var matches: [ReaderSearchMatch]
+    @Binding var activeMatchIndex: Int?
+    @Binding var isSearching: Bool
+    @Binding var history: [String]
+    let onRunSearch: (String) -> Void
+    let onSelectMatch: (Int) -> Void
+    let onDeleteHistoryItem: (String) -> Void
+    let onClearHistory: () -> Void
+    let onCloseSearchMode: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var query: String = ""
-    @State private var matches: [ReaderSearchMatch] = []
-    @State private var isSearching: Bool = false
+    @FocusState private var isFieldFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
+                // Search Input Bar
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
                     TextField("在全书正文中搜索…", text: $query)
+                        .focused($isFieldFocused)
                         .submitLabel(.search)
-                        .onSubmit { runSearch() }
+                        .onSubmit {
+                            onRunSearch(query)
+                        }
                     if !query.isEmpty {
                         Button {
                             query = ""
                             matches = []
+                            activeMatchIndex = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -1416,34 +2072,137 @@ private struct ReaderSearchSheet: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .liquidGlassCapsule()
+                .background(
+                    Capsule().fill(Color(uiColor: .secondarySystemGroupedBackground))
+                )
                 .padding(.horizontal, 16)
+                .padding(.top, 4)
 
                 if isSearching {
                     ProgressView("搜索全书中…")
-                        .padding(.top, 40)
+                        .padding(.top, 44)
                     Spacer()
+                } else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // Recent Search History View
+                    if history.isEmpty {
+                        Spacer()
+                        VStack(spacing: 8) {
+                            Image(systemName: "text.magnifyingglass")
+                                .font(.largeTitle)
+                                .foregroundStyle(.secondary.opacity(0.6))
+                            Text("输入关键词搜索全书内容")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    } else {
+                        List {
+                            Section {
+                                ForEach(history, id: \.self) { item in
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            FolioHaptics.light()
+                                            query = item
+                                            onRunSearch(item)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "clock.arrow.circlepath")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                Text(item)
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            FolioHaptics.light()
+                                            withAnimation {
+                                                onDeleteHistoryItem(item)
+                                            }
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(6)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("删除搜索记录 \(item)")
+                                    }
+                                    .swipeActions {
+                                        Button("删除", role: .destructive) {
+                                            onDeleteHistoryItem(item)
+                                        }
+                                    }
+                                }
+                            } header: {
+                                HStack {
+                                    Text("最近搜索（\(history.count)）")
+                                    Spacer()
+                                    Button("清空全部") {
+                                        FolioHaptics.light()
+                                        withAnimation {
+                                            onClearHistory()
+                                        }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                }
+                            }
+                        }
+                        .listStyle(.insetGrouped)
+                    }
                 } else if matches.isEmpty {
                     Spacer()
-                    Text(query.isEmpty ? "输入关键词搜索全书内容" : "未找到匹配段落")
+                    Text("未找到包含「\(query)」的段落")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
                 } else {
-                    List(matches) { m in
+                    HStack {
+                        Text("共找到 \(matches.count) 处匹配")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("点击跳转并高亮，返回仍保持搜索")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 18)
+
+                    List(Array(matches.enumerated()), id: \.element.id) { idx, m in
+                        let isCurrent = (activeMatchIndex == idx)
                         Button {
-                            onSelectMatch(m.chapterIndex, m.localRatio)
+                            FolioHaptics.light()
+                            onSelectMatch(idx)
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(m.chapterTitle)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(FolioTheme.accent)
-                                Text(m.snippet)
+                                HStack {
+                                    Text(m.chapterTitle)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(FolioTheme.accent)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if isCurrent {
+                                        Text("当前定位")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(FolioTheme.accent))
+                                    }
+                                }
+                                Text(highlightedSnippet(m.snippet, keyword: query))
                                     .font(.caption)
                                     .foregroundStyle(.primary)
                                     .lineLimit(3)
+                                    .lineSpacing(2)
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 3)
                         }
                     }
                     .listStyle(.plain)
@@ -1453,46 +2212,38 @@ private struct ReaderSearchSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        FolioHaptics.light()
+                        onCloseSearchMode()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                if query.isEmpty {
+                    isFieldFocused = true
                 }
             }
         }
     }
 
-    private func runSearch() {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return }
-        isSearching = true
-        let chapters = book.chapters
-        Task.detached(priority: .userInitiated) {
-            var found: [ReaderSearchMatch] = []
-            for ch in chapters {
-                guard let html = try? String(contentsOf: ch.fileURL, encoding: .utf8) else { continue }
-                let plain = EbookParser.stripTagsQuick(html)
-                let lowerPlain = plain.lowercased()
-                let lowerNeedle = needle.lowercased()
-                var searchStart = lowerPlain.startIndex
-                var hitsInChapter = 0
-                while hitsInChapter < 4,
-                      let range = lowerPlain.range(of: lowerNeedle, range: searchStart..<lowerPlain.endIndex) {
-                    let dist = lowerPlain.distance(from: lowerPlain.startIndex, to: range.lowerBound)
-                    let ratio = Double(dist) / Double(max(1, lowerPlain.count))
-                    let snipStart = plain.index(plain.startIndex, offsetBy: max(0, dist - 24), limitedBy: plain.endIndex) ?? plain.startIndex
-                    let snipEnd = plain.index(plain.startIndex, offsetBy: min(plain.count, dist + needle.count + 48), limitedBy: plain.endIndex) ?? plain.endIndex
-                    let snippet = "…" + String(plain[snipStart..<snipEnd]) + "…"
-                    found.append(ReaderSearchMatch(chapterIndex: ch.index, chapterTitle: ch.title, snippet: snippet, localRatio: ratio))
-                    hitsInChapter += 1
-                    searchStart = range.upperBound
-                    if found.count >= 80 { break }
-                }
-                if found.count >= 80 { break }
-            }
-            let results = found
-            await MainActor.run {
-                matches = results
-                isSearching = false
+    private func highlightedSnippet(_ snippet: String, keyword: String) -> AttributedString {
+        var attributed = AttributedString(snippet)
+        let needle = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return attributed }
+
+        var searchRange = attributed.startIndex..<attributed.endIndex
+        while let foundRange = attributed[searchRange].range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) {
+            attributed[foundRange].backgroundColor = Color.orange.opacity(0.28)
+            attributed[foundRange].foregroundColor = FolioTheme.accent
+            attributed[foundRange].inlinePresentationIntent = .stronglyEmphasized
+            if foundRange.upperBound < attributed.endIndex {
+                searchRange = foundRange.upperBound..<attributed.endIndex
+            } else {
+                break
             }
         }
+        return attributed
     }
 }
 
