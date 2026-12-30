@@ -566,6 +566,34 @@ struct ReaderFontOption: Identifiable, Hashable {
     }
 }
 
+enum ReaderHUDLayoutMode: String, CaseIterable, Codable, Identifiable {
+    case classic = "classic"
+    case oneHanded = "one_handed"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .classic: return "经典上下"
+        case .oneHanded: return "单手底栏"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .classic: return "顶栏功能 + 底部进度"
+        case .oneHanded: return "按键汇聚底部，拇指直达"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .classic: return "rectangle.split.1x2"
+        case .oneHanded: return "hand.point.up.left.fill"
+        }
+    }
+}
+
 struct ReaderSettings: Codable, Equatable {
     var theme: ReaderTheme = .paper
     var fontId: String = "KingHwaOldSong"
@@ -575,10 +603,33 @@ struct ReaderSettings: Codable, Equatable {
     var horizontalMargin: Double = 22.0
     var textAlignment: ReaderTextAlignment = .justified
     var pageTurnStyle: PageTurnStyle = .slide
+    var hudLayoutMode: ReaderHUDLayoutMode = .classic
     var showFooterInfo: Bool = true
     var enableFirstLineIndent: Bool = true
 
     private static let defaultsKey = "folioshelf.reader_settings.v1"
+
+    enum CodingKeys: String, CodingKey {
+        case theme, fontId, fontSize, lineHeight, paragraphSpacing, horizontalMargin
+        case textAlignment, pageTurnStyle, hudLayoutMode, showFooterInfo, enableFirstLineIndent
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        theme = try c.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? .paper
+        fontId = try c.decodeIfPresent(String.self, forKey: .fontId) ?? "KingHwaOldSong"
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 19.0
+        lineHeight = try c.decodeIfPresent(Double.self, forKey: .lineHeight) ?? 1.75
+        paragraphSpacing = try c.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 0.72
+        horizontalMargin = try c.decodeIfPresent(Double.self, forKey: .horizontalMargin) ?? 22.0
+        textAlignment = try c.decodeIfPresent(ReaderTextAlignment.self, forKey: .textAlignment) ?? .justified
+        pageTurnStyle = try c.decodeIfPresent(PageTurnStyle.self, forKey: .pageTurnStyle) ?? .slide
+        hudLayoutMode = try c.decodeIfPresent(ReaderHUDLayoutMode.self, forKey: .hudLayoutMode) ?? .classic
+        showFooterInfo = try c.decodeIfPresent(Bool.self, forKey: .showFooterInfo) ?? true
+        enableFirstLineIndent = try c.decodeIfPresent(Bool.self, forKey: .enableFirstLineIndent) ?? true
+    }
 
     static func load() -> ReaderSettings {
         guard let data = UserDefaults.standard.data(forKey: defaultsKey),

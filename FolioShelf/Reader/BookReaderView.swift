@@ -454,7 +454,9 @@ struct BookReaderView: View {
 
     private func scrubReturnPillOverlay(anchor: ScrubReturnAnchor) -> some View {
         let bottomOffset: CGFloat = {
-            if showHUD { return 118 }
+            if showHUD {
+                return settings.hudLayoutMode == .oneHanded ? 188 : 118
+            }
             if isSearchModeActive && !showSearchSheet { return 86 }
             return 34
         }()
@@ -588,13 +590,171 @@ struct BookReaderView: View {
             .padding(.vertical, 9)
             .liquidGlassCard(cornerRadius: 22, padding: 0)
             .padding(.horizontal, 16)
-            .padding(.bottom, showHUD ? 116 : 26)
+            .padding(.bottom, showHUD ? (settings.hudLayoutMode == .oneHanded ? 186 : 116) : 26)
         }
     }
 
-    // MARK: - Apple Books Liquid Glass HUD Overlay
+    // MARK: - Apple Books Liquid Glass HUD Overlay (Classic & One-Handed Modes)
 
+    @ViewBuilder
     private func readerHUDOverlay(book: ParsedBook) -> some View {
+        if settings.hudLayoutMode == .oneHanded {
+            oneHandedHUDOverlay(book: book)
+        } else {
+            classicHUDOverlay(book: book)
+        }
+    }
+
+    // MARK: - One-Handed Ergonomic Bottom Command Dock HUD
+
+    private func oneHandedHUDOverlay(book: ParsedBook) -> some View {
+        VStack(spacing: 0) {
+            // Minimal, unobtrusive floating title badge at top (no thumb-stretching buttons required)
+            VStack(spacing: 2) {
+                Text(record.title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if !currentChapterTitle.isEmpty {
+                    Text(currentChapterTitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 8)
+            .liquidGlassCapsule()
+            .padding(.horizontal, 28)
+            .padding(.top, 10)
+
+            Spacer()
+
+            // Unified Bottom Thumb-Reach Command Dock
+            VStack(spacing: 12) {
+                if isScrubbing {
+                    scrubPreviewPopup(book: book)
+                        .transition(.scale(scale: 0.94).combined(with: .opacity))
+                }
+
+                VStack(spacing: 11) {
+                    scrubberControlBlock(book: book)
+
+                    Divider()
+                        .opacity(0.35)
+
+                    HStack(spacing: 6) {
+                        oneHandedActionButton(
+                            icon: "xmark",
+                            title: "关闭",
+                            tint: .primary
+                        ) {
+                            FolioHaptics.light()
+                            commitAndDismiss()
+                        }
+
+                        oneHandedActionButton(
+                            icon: "list.bullet",
+                            title: "目录",
+                            tint: .primary
+                        ) {
+                            FolioHaptics.light()
+                            showTOCSheet = true
+                        }
+
+                        oneHandedActionButton(
+                            icon: isCurrentPageBookmarked ? "bookmark.fill" : "bookmark",
+                            title: isCurrentPageBookmarked ? "已签" : "书签",
+                            tint: isCurrentPageBookmarked ? Self.bookmarkRibbonColor : .primary,
+                            isHighlighted: isCurrentPageBookmarked,
+                            highlightColor: Self.bookmarkRibbonColor
+                        ) {
+                            FolioHaptics.light()
+                            toggleBookmarkOrAddHighlight()
+                        }
+
+                        if !book.isPDF {
+                            oneHandedActionButton(
+                                icon: "magnifyingglass",
+                                title: "搜索",
+                                tint: isSearchModeActive ? FolioTheme.accent : .primary,
+                                isHighlighted: isSearchModeActive,
+                                highlightColor: FolioTheme.accent
+                            ) {
+                                FolioHaptics.light()
+                                showSearchSheet = true
+                            }
+                        }
+
+                        Button {
+                            FolioHaptics.light()
+                            appearanceDetent = .height(350)
+                            showAppearanceSheet = true
+                        } label: {
+                            VStack(spacing: 4) {
+                                Text("Aa")
+                                    .font(.system(size: 16, weight: .bold, design: .serif))
+                                    .foregroundStyle(.primary)
+                                    .frame(height: 20)
+                                Text("外观")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.08))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 12)
+                .liquidGlassCard(cornerRadius: 28, padding: 0)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
+        }
+    }
+
+    private func oneHandedActionButton(
+        icon: String,
+        title: String,
+        tint: Color,
+        isHighlighted: Bool = false,
+        highlightColor: Color = FolioTheme.accent,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(height: 20)
+                Text(title)
+                    .font(.system(size: 10, weight: isHighlighted ? .bold : .medium))
+                    .foregroundStyle(isHighlighted ? highlightColor : .secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(isHighlighted ? highlightColor.opacity(0.14) : Color.secondary.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isHighlighted ? highlightColor.opacity(0.38) : Color.clear, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Classic Top + Bottom HUD
+
+    private func classicHUDOverlay(book: ParsedBook) -> some View {
         VStack(spacing: 0) {
             // Top Bar
             HStack(spacing: 10) {
@@ -697,119 +857,125 @@ struct BookReaderView: View {
                         .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
 
-                VStack(spacing: 10) {
-                    HStack {
-                        Button {
-                            FolioHaptics.light()
-                            jumpRelativeChapter(delta: -1)
-                        } label: {
-                            Image(systemName: "chevron.backward")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 30, height: 30)
-                                .liquidGlassCapsule()
+                scrubberControlBlock(book: book)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .liquidGlassCard(cornerRadius: 24, padding: 0)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+            }
+        }
+    }
+
+    // MARK: - Shared Scrubber Control Block (Used by Both Classic & One-Handed HUDs)
+
+    private func scrubberControlBlock(book: ParsedBook) -> some View {
+        VStack(spacing: 10) {
+            HStack {
+                Button {
+                    FolioHaptics.light()
+                    jumpRelativeChapter(delta: -1)
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .liquidGlassCapsule()
+                }
+                .buttonStyle(.plain)
+                .disabled(book.isPDF ? pdfCurrentPage <= 0 : bridge.currentChapterIndex <= 0)
+
+                IllustrationProgressScrubber(
+                    progress: isScrubbing ? scrubProgress : globalProgress,
+                    illustrations: book.allIllustrations,
+                    onScrubChanged: { newProgress, snappedIllus in
+                        if !isScrubbing {
+                            isScrubExcerptPinned = false
+                            scrubDwellExcerpt = nil
+                            preScrubAnchor = ScrubReturnAnchor(
+                                chapterIndex: book.isPDF ? 0 : bridge.currentChapterIndex,
+                                pageInChapter: book.isPDF ? pdfCurrentPage : bridge.currentPage,
+                                globalProgress: globalProgress,
+                                isPDF: book.isPDF,
+                                remainingPageTurns: 4
+                            )
                         }
-                        .buttonStyle(.plain)
-                        .disabled(book.isPDF ? pdfCurrentPage <= 0 : bridge.currentChapterIndex <= 0)
+                        isScrubbing = true
+                        scrubProgress = newProgress
 
-                        IllustrationProgressScrubber(
-                            progress: isScrubbing ? scrubProgress : globalProgress,
-                            illustrations: book.allIllustrations,
-                            onScrubChanged: { newProgress, snappedIllus in
-                                if !isScrubbing {
-                                    isScrubExcerptPinned = false
-                                    scrubDwellExcerpt = nil
-                                    preScrubAnchor = ScrubReturnAnchor(
-                                        chapterIndex: book.isPDF ? 0 : bridge.currentChapterIndex,
-                                        pageInChapter: book.isPDF ? pdfCurrentPage : bridge.currentPage,
-                                        globalProgress: globalProgress,
-                                        isPDF: book.isPDF,
-                                        remainingPageTurns: 4
-                                    )
-                                }
-                                isScrubbing = true
-                                scrubProgress = newProgress
-
-                                if snappedIllus?.id != hoveredIllustration?.id {
-                                    hoveredIllustration = snappedIllus
-                                    if let illus = snappedIllus {
-                                        FolioHaptics.selection()
-                                        hoveredIllusImage = UIImage(contentsOfFile: illus.imageURL.path)
-                                        scrubDwellTask?.cancel()
-                                    } else {
-                                        hoveredIllusImage = nil
-                                    }
-                                }
-
-                                if snappedIllus == nil {
-                                    updateScrubPreview(for: newProgress, in: book)
-                                }
-                            },
-                            onScrubEnded: { finalProgress, snappedIllus in
+                        if snappedIllus?.id != hoveredIllustration?.id {
+                            hoveredIllustration = snappedIllus
+                            if let illus = snappedIllus {
+                                FolioHaptics.selection()
+                                hoveredIllusImage = UIImage(contentsOfFile: illus.imageURL.path)
                                 scrubDwellTask?.cancel()
-                                isScrubExcerptPinned = false
-                                scrubDwellExcerpt = nil
-                                isScrubbing = false
-
-                                if let anchor = preScrubAnchor, abs(finalProgress - anchor.globalProgress) >= 0.012 {
-                                    ignoreNextPageTurnForReturn = true
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
-                                        scrubReturnAnchor = anchor
-                                    }
-                                }
-                                preScrubAnchor = nil
-
-                                if let illus = snappedIllus {
-                                    jumpToIllustration(illus)
-                                } else {
-                                    jumpToGlobalProgress(finalProgress, in: book)
-                                }
-                                hoveredIllustration = nil
+                            } else {
                                 hoveredIllusImage = nil
                             }
-                        )
-
-                        Button {
-                            FolioHaptics.light()
-                            jumpRelativeChapter(delta: 1)
-                        } label: {
-                            Image(systemName: "chevron.forward")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 30, height: 30)
-                                .liquidGlassCapsule()
                         }
-                        .buttonStyle(.plain)
-                    }
 
-                    HStack {
-                        if !book.allIllustrations.isEmpty {
-                            HStack(spacing: 4) {
-                                Image(systemName: "diamond.fill")
-                                    .font(.system(size: 7))
-                                    .foregroundStyle(.orange)
-                                Text("含 \(book.allIllustrations.count) 处插画标记 · 拖动停顿可预览内容")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                        if snappedIllus == nil {
+                            updateScrubPreview(for: newProgress, in: book)
+                        }
+                    },
+                    onScrubEnded: { finalProgress, snappedIllus in
+                        scrubDwellTask?.cancel()
+                        isScrubExcerptPinned = false
+                        scrubDwellExcerpt = nil
+                        isScrubbing = false
+
+                        if let anchor = preScrubAnchor, abs(finalProgress - anchor.globalProgress) >= 0.012 {
+                            ignoreNextPageTurnForReturn = true
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
+                                scrubReturnAnchor = anchor
                             }
-                        } else {
-                            Text(currentChapterTitle)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
                         }
-                        Spacer()
-                        Text("\(Int(((isScrubbing ? scrubProgress : globalProgress) * 100).rounded()))%")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(FolioTheme.accent)
+                        preScrubAnchor = nil
+
+                        if let illus = snappedIllus {
+                            jumpToIllustration(illus)
+                        } else {
+                            jumpToGlobalProgress(finalProgress, in: book)
+                        }
+                        hoveredIllustration = nil
+                        hoveredIllusImage = nil
                     }
+                )
+
+                Button {
+                    FolioHaptics.light()
+                    jumpRelativeChapter(delta: 1)
+                } label: {
+                    Image(systemName: "chevron.forward")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .liquidGlassCapsule()
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
-                .liquidGlassCard(cornerRadius: 24, padding: 0)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
+                .buttonStyle(.plain)
+            }
+
+            HStack {
+                if !book.allIllustrations.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "diamond.fill")
+                            .font(.system(size: 7))
+                            .foregroundStyle(.orange)
+                        Text("含 \(book.allIllustrations.count) 处插画标记 · 拖动停顿可预览内容")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(currentChapterTitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text("\(Int(((isScrubbing ? scrubProgress : globalProgress) * 100).rounded()))%")
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(FolioTheme.accent)
             }
         }
     }
@@ -1804,6 +1970,54 @@ private struct ReaderAppearanceSheet: View {
                     .padding(14)
                     .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
 
+                    // 2b. Reader HUD Layout Mode (Classic vs One-Handed Ergonomic Bottom Dock)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("界面操作布局")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            ForEach(ReaderHUDLayoutMode.allCases) { mode in
+                                let selected = settings.hudLayoutMode == mode
+                                Button {
+                                    FolioHaptics.selection()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                        settings.hudLayoutMode = mode
+                                    }
+                                    onCommitSave()
+                                } label: {
+                                    HStack(spacing: 9) {
+                                        Image(systemName: mode.systemImage)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(selected ? .white : FolioTheme.accent)
+                                            .frame(width: 28, height: 28)
+                                            .background(
+                                                Circle().fill(selected ? Color.white.opacity(0.22) : FolioTheme.accent.opacity(0.12))
+                                            )
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(mode.title)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(selected ? .white : .primary)
+                                            Text(mode.subtitle)
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(selected ? FolioTheme.accent : Color.secondary.opacity(0.10))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
+
                     // 3. Page-Turn Animation Style
                     VStack(alignment: .leading, spacing: 10) {
                         Text("翻页动效")
@@ -2027,43 +2241,69 @@ private struct ReaderTOCSheet: View {
                 .padding(.horizontal, 16)
 
                 if selectedTab == 0 {
-                    List(book.chapters) { chapter in
-                        Button {
-                            FolioHaptics.light()
-                            onSelectChapter(chapter.index)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text(chapter.title)
-                                    .font(.subheadline.weight(chapter.index == currentChapterIndex ? .bold : .regular))
-                                    .foregroundStyle(chapter.index == currentChapterIndex ? FolioTheme.accent : .primary)
-                                    .lineLimit(2)
-
-                                Spacer()
-
-                                // Illustration marker badge directly in the TOC row!
-                                if chapter.hasIllustrations {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "photo.fill")
-                                            .font(.system(size: 10))
-                                        Text("\(chapter.illustrations.count)")
-                                            .font(.caption2.weight(.bold).monospacedDigit())
+                    ScrollViewReader { scrollProxy in
+                        List(book.chapters) { chapter in
+                            let isCurrent = chapter.index == currentChapterIndex
+                            Button {
+                                FolioHaptics.light()
+                                onSelectChapter(chapter.index)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    if isCurrent {
+                                        Capsule()
+                                            .fill(FolioTheme.accent)
+                                            .frame(width: 3.5, height: 20)
                                     }
-                                    .foregroundStyle(.orange)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(Color.orange.opacity(0.14)))
-                                }
 
-                                if chapter.index == currentChapterIndex {
-                                    Image(systemName: "bookmark.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(FolioTheme.accent)
+                                    Text(chapter.title)
+                                        .font(.subheadline.weight(isCurrent ? .bold : .regular))
+                                        .foregroundStyle(isCurrent ? FolioTheme.accent : .primary)
+                                        .lineLimit(2)
+
+                                    Spacer()
+
+                                    // Illustration marker badge directly in the TOC row!
+                                    if chapter.hasIllustrations {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "photo.fill")
+                                                .font(.system(size: 10))
+                                            Text("\(chapter.illustrations.count)")
+                                                .font(.caption2.weight(.bold).monospacedDigit())
+                                        }
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                    }
+
+                                    if isCurrent {
+                                        Text("当前")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2.5)
+                                            .background(Capsule().fill(FolioTheme.accent))
+                                    }
+                                }
+                                .padding(.vertical, 3)
+                            }
+                            .id(chapter.index)
+                            .listRowBackground(isCurrent ? FolioTheme.accent.opacity(0.08) : Color.clear)
+                        }
+                        .listStyle(.plain)
+                        .onAppear {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                                scrollProxy.scrollTo(currentChapterIndex, anchor: .center)
+                            }
+                        }
+                        .onChange(of: selectedTab) { _, tab in
+                            if tab == 0 {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                    scrollProxy.scrollTo(currentChapterIndex, anchor: .center)
                                 }
                             }
-                            .padding(.vertical, 2)
                         }
                     }
-                    .listStyle(.plain)
                 } else if selectedTab == 1 {
                     if book.allIllustrations.isEmpty {
                         VStack(spacing: 10) {
