@@ -591,8 +591,8 @@ struct BookDetailView: View {
                 }
                 ProgressView(value: stats.currentProgress)
                     .tint(stats.currentStatus == .finished ? .green : FolioTheme.accent)
-                if let ch = stats.currentChapterTitle, !ch.isEmpty {
-                    Text("当前章节：\(ch)")
+                if !stats.currentChapterTitle.isEmpty {
+                    Text("当前章节：\(stats.currentChapterTitle)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

@@ -369,8 +369,8 @@ struct DownloadsView: View {
                                         .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
-                                    if let ch = stats.currentChapterTitle, !ch.isEmpty, status != .finished {
-                                        Text("· \(ch)")
+                                    if !stats.currentChapterTitle.isEmpty, status != .finished {
+                                        Text("· \(stats.currentChapterTitle)")
                                             .font(.system(size: 10))
                                             .foregroundStyle(.tertiary)
                                             .lineLimit(1)
