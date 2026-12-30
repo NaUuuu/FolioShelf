@@ -138,6 +138,10 @@ struct BookReadingStats: Codable, Identifiable, Equatable {
         Int((max(0, min(1, currentProgress)) * 100).rounded())
     }
 
+    var progressPercentage: Int {
+        progressPercentInt
+    }
+
     var formattedTotalDuration: String {
         Self.formatDuration(totalReadingSeconds)
     }

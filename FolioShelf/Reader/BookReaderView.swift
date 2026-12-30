@@ -1487,8 +1487,9 @@ private struct ReaderSearchSheet: View {
                 }
                 if found.count >= 80 { break }
             }
+            let results = found
             await MainActor.run {
-                matches = found
+                matches = results
                 isSearching = false
             }
         }
