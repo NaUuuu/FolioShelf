@@ -26,6 +26,7 @@ struct FolioShelfApp: App {
                 .environmentObject(appState)
                 .environmentObject(appState.routeManager)
                 .environmentObject(appState.downloadStore)
+                .environmentObject(appState.analyticsStore)
                 .onOpenURL { url in
                     appState.handleExternalOpenURL(url)
                 }
@@ -86,14 +87,22 @@ struct RootContainerView: View {
                     .environmentObject(appState)
                     .environmentObject(appState.routeManager)
                     .environmentObject(appState.downloadStore)
+                    .environmentObject(appState.analyticsStore)
             case .importBook:
                 ImportBookSheet(preselectedBook: appState.importTargetBook)
                     .environmentObject(appState)
             }
         }
+        .fullScreenCover(item: $appState.activeReaderRecord) { record in
+            BookReaderView(record: record)
+                .environmentObject(appState)
+                .environmentObject(appState.analyticsStore)
+                .environmentObject(appState.downloadStore)
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 appState.routeManager.refreshOnForegroundIfNeeded()
+                appState.analyticsStore.evaluatePassiveStatusTransitions()
                 appState.scanDocumentsInbox()
                 appState.presentPendingImportIfReady()
             }

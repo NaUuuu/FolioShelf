@@ -584,16 +584,16 @@ enum AppTab: Int, CaseIterable, Identifiable {
         case .discover: return "发现"
         case .library: return "书库"
         case .search: return "搜索"
-        case .downloads: return "下载"
+        case .downloads: return "书架"
         }
     }
 
     var systemImage: String {
         switch self {
         case .discover: return "sparkles"
-        case .library: return "books.vertical.fill"
+        case .library: return "square.grid.2x2.fill"
         case .search: return "magnifyingglass"
-        case .downloads: return "arrow.down.circle.fill"
+        case .downloads: return "books.vertical.fill"
         }
     }
 }

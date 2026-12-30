@@ -28,10 +28,14 @@ final class AppState: ObservableObject {
     private var hasPendingExternalImportPrompt: Bool = false
     private var recentlyHandledExternalURLs: [String: Date] = [:]
 
+    // Active full-screen Reader presentation
+    @Published var activeReaderRecord: DownloadRecord? = nil
+
     let routeManager: NetworkRouteManager
     let api: CalibreAPIClient
     let recommendationEngine: RecommendationEngine
     let downloadStore: DownloadHistoryStore
+    let analyticsStore: ReadingAnalyticsStore
 
     init() {
         let loaded = ServerConfig.load()
@@ -48,10 +52,20 @@ final class AppState: ObservableObject {
         self.api = client
         self.recommendationEngine = RecommendationEngine(api: client)
         self.downloadStore = DownloadHistoryStore()
+        self.analyticsStore = ReadingAnalyticsStore()
 
         rm.onRouteChanged = { [weak self] _ in
             guard let self else { return }
             self.api.invalidateAuthState()
+        }
+
+        self.analyticsStore.onStatusSyncNeeded = { [weak self] bookId, newStatus in
+            guard let self else { return }
+            self.readStatusOverrides[bookId] = newStatus
+            Task { [weak self] in
+                guard let self, self.isAuthenticated else { return }
+                try? await self.api.setBookReadStatus(bookId: bookId, status: newStatus)
+            }
         }
 
         AppState.shared = self
@@ -69,6 +83,7 @@ final class AppState: ObservableObject {
         authErrorMessage = nil
         defer {
             isBootstrapping = false
+            analyticsStore.evaluatePassiveStatusTransitions()
             scanDocumentsInbox()
             presentPendingImportIfReady()
         }
@@ -138,15 +153,38 @@ final class AppState: ObservableObject {
     }
 
     func effectiveReadStatus(for book: BookSummary) -> ReadStatusOption {
+        let serverStatus = ReadStatusOption.resolve(readStatus: book.readStatus, read: book.read, inProgress: book.inProgress)
         if let override = readStatusOverrides[book.id] {
             return override
         }
-        return ReadStatusOption.resolve(readStatus: book.readStatus, read: book.read, inProgress: book.inProgress)
+        return analyticsStore.effectiveStatus(for: book.id, serverFallback: serverStatus)
     }
 
-    func updateReadStatus(bookId: Int, status: ReadStatusOption) async throws {
-        try await api.setBookReadStatus(bookId: bookId, status: status)
+    func updateReadStatus(
+        bookId: Int,
+        status: ReadStatusOption,
+        isManual: Bool = true,
+        title: String = "",
+        authors: [String] = [],
+        tags: [String] = []
+    ) async throws {
+        if isManual {
+            analyticsStore.applyManualStatus(bookId: bookId, status: status, title: title, authors: authors, tags: tags)
+        }
         readStatusOverrides[bookId] = status
+        try await api.setBookReadStatus(bookId: bookId, status: status)
+    }
+
+    func openReader(for record: DownloadRecord) {
+        if let current = activeReaderRecord, current.id != record.id {
+            activeReaderRecord = nil
+            Task {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                activeReaderRecord = record
+            }
+        } else {
+            activeReaderRecord = record
+        }
     }
 
     func switchNetworkRouteAndRefresh() async {

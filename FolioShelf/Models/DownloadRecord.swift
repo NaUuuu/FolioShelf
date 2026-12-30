@@ -3,11 +3,13 @@ import Foundation
 enum DownloadActionKind: String, Codable {
     case downloaded
     case shared
+    case read
 
     var label: String {
         switch self {
         case .downloaded: return "已下载"
         case .shared: return "已分享"
+        case .read: return "阅读中"
         }
     }
 
@@ -15,6 +17,7 @@ enum DownloadActionKind: String, Codable {
         switch self {
         case .downloaded: return "arrow.down.circle.fill"
         case .shared: return "square.and.arrow.up.circle.fill"
+        case .read: return "book.fill"
         }
     }
 }

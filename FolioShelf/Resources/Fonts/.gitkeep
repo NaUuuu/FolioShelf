@@ -1,0 +1,2 @@
+# Bundled .woff2 Chinese literary reading fonts are fetched and compressed during CI build
+# so the git repository stays lightweight while the compiled .ipa contains all offline fonts.

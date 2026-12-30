@@ -56,6 +56,19 @@ final class DownloadHistoryStore: ObservableObject {
         return nil
     }
 
+    func preferredReadableRecord(bookId: Int) -> DownloadRecord? {
+        let preferredOrder = ["EPUB", "KEPUB", "TXT", "PDF", "FB2", "CBZ", "HTML", "RTF"]
+        let matching = records.filter {
+            $0.bookId == bookId && FileManager.default.fileExists(atPath: localFileURL(for: $0).path)
+        }
+        for fmt in preferredOrder {
+            if let hit = matching.first(where: { $0.format.uppercased() == fmt }) {
+                return hit
+            }
+        }
+        return matching.first
+    }
+
     func localFileURL(for record: DownloadRecord) -> URL {
         baseDirectory.appendingPathComponent(record.fileName)
     }
@@ -157,6 +170,15 @@ final class DownloadHistoryStore: ObservableObject {
     func delete(_ record: DownloadRecord) {
         records.removeAll { $0.id == record.id }
         removeFiles(for: record)
+        persist()
+    }
+
+    func deleteRecords(withIds ids: Set<UUID>) {
+        let toRemove = records.filter { ids.contains($0.id) }
+        for rec in toRemove {
+            removeFiles(for: rec)
+        }
+        records.removeAll { ids.contains($0.id) }
         persist()
     }
 

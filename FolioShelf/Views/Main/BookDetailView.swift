@@ -5,6 +5,7 @@ struct BookDetailView: View {
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var downloadStore: DownloadHistoryStore
+    @EnvironmentObject private var analyticsStore: ReadingAnalyticsStore
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var detail: BookDetail?
@@ -107,6 +108,10 @@ struct BookDetailView: View {
                         actionButtonsSection(for: book)
                         readingStatusSection(for: book)
 
+                        if let stats = analyticsStore.stats(for: book.id), stats.hasAnyReadingActivity {
+                            readingTelemetryCard(stats: stats)
+                        }
+
                         if !book.plainDescription.isEmpty {
                             synopsisSection(text: book.plainDescription)
                         }
@@ -186,6 +191,11 @@ struct BookDetailView: View {
         }
         .onChange(of: appState.bookMutationVersion) { _, _ in
             Task { await loadDetail(forceRefresh: true) }
+        }
+        .onChange(of: analyticsStore.statsByBookId[bookId]?.currentStatus) { _, updated in
+            if let updated {
+                currentReadStatus = updated
+            }
         }
         .task(id: bookId) {
             await loadDetail(forceRefresh: false)
@@ -311,17 +321,59 @@ struct BookDetailView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Download & Share Liquid Glass Actions
+    // MARK: - Read, Download & Share Liquid Glass Actions
+
+    private func preferredReadableFormat(for book: BookDetail) -> BookFormat? {
+        let order = ["EPUB", "KEPUB", "TXT", "PDF", "FB2", "CBZ", "HTML", "RTF"]
+        for fmt in order {
+            if let match = book.formats.first(where: { $0.format.uppercased() == fmt }) {
+                return match
+            }
+        }
+        return book.formats.first
+    }
 
     private func actionButtonsSection(for book: BookDetail) -> some View {
-        VStack(spacing: 12) {
+        let localReadable = downloadStore.preferredReadableRecord(bookId: book.id)
+        let stats = analyticsStore.stats(for: book.id)
+        let progressPct = stats?.progressPercentage ?? 0
+        let readButtonTitle: String = {
+            if currentReadStatus == .finished {
+                return localReadable != nil ? "重温本书" : "下载并重温本书"
+            }
+            if progressPct > 0 {
+                return localReadable != nil ? "继续阅读（\(progressPct)%）" : "下载并继续阅读（\(progressPct)%）"
+            }
+            return localReadable != nil ? "开始阅读" : "下载并阅读"
+        }()
+
+        return VStack(spacing: 12) {
             if book.formats.isEmpty {
-                Text("此书籍暂无可下载的电子书文件")
+                Text("此书籍暂无可阅读或下载的电子书文件")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
                     .liquidGlassCard(cornerRadius: 18, padding: 14)
             } else {
+                // Primary Apple Books-style Read CTA (auto-downloads onto Bookshelf if needed)
+                Button {
+                    FolioHaptics.medium()
+                    Task { await performReadNow(book: book) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: progressPct > 0 ? "book.pages.fill" : "book.fill")
+                            .font(.body.weight(.semibold))
+                        Text(readButtonTitle)
+                            .font(.headline.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 15)
+                    .liquidGlassCapsule(isSelected: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(activeDownloadFormat != nil)
+
                 HStack(spacing: 12) {
                     if book.formats.count == 1, let single = book.formats.first {
                         Button {
@@ -341,7 +393,7 @@ struct BookDetailView: View {
                                 } label: {
                                     let saved = downloadStore.existingRecord(bookId: book.id, format: fmt.format) != nil
                                     Label(
-                                        "\(fmt.format.uppercased())\(fmt.formattedSize.isEmpty ? "" : " (\(fmt.formattedSize))")\(saved ? " · 已下载" : "")",
+                                        "\(fmt.format.uppercased())\(fmt.formattedSize.isEmpty ? "" : " (\(fmt.formattedSize))")\(saved ? " · 已在书架" : "")",
                                         systemImage: saved ? "checkmark.circle.fill" : "arrow.down.circle"
                                     )
                                 }
@@ -385,7 +437,7 @@ struct BookDetailView: View {
                 if let activeFormat = activeDownloadFormat {
                     VStack(spacing: 6) {
                         HStack {
-                            Text("正在获取 \(activeFormat.uppercased())…")
+                            Text("正在下载 \(activeFormat.uppercased()) 到书架…")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -410,7 +462,7 @@ struct BookDetailView: View {
                         Image(systemName: "checkmark.seal.fill")
                             .font(.caption)
                             .foregroundStyle(.green)
-                        Text("已在下载历史中保存：\(savedFormats.map(\.format).joined(separator: " / "))")
+                        Text("已在本地书架中保存：\(savedFormats.map(\.format).joined(separator: " / "))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -422,10 +474,11 @@ struct BookDetailView: View {
         .padding(.horizontal, 20)
     }
 
-    // MARK: - Reading Status Selector (Unread / In Progress / Finished + More)
+    // MARK: - Reading Status Selector (Unread / In Progress / Finished + Dynamic Telemetry)
 
     private func readingStatusSection(for book: BookDetail) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let stats = analyticsStore.stats(for: book.id)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("阅读状态")
                     .font(.caption.weight(.semibold))
@@ -435,6 +488,10 @@ struct BookDetailView: View {
                     ProgressView().controlSize(.mini)
                 } else if currentReadStatus == .onHold || currentReadStatus == .didNotFinish {
                     ReadStatusBadge(status: currentReadStatus)
+                } else if stats?.isPermanentlyFinished == true {
+                    Label("已读锁定", systemImage: "lock.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.green)
                 }
             }
 
@@ -486,35 +543,133 @@ struct BookDetailView: View {
                 }
                 .disabled(isUpdatingReadStatus)
             }
+
+            if let reason = stats?.statusReason, !reason.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.caption2)
+                        .foregroundStyle(FolioTheme.accent)
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+            }
         }
         .liquidGlassCard(cornerRadius: 20, padding: 14)
         .padding(.horizontal, 20)
     }
 
+    // MARK: - Permanent Reading Archive Card (Visible Even After Removal From Local Bookshelf)
+
+    private func readingTelemetryCard(stats: BookReadingStats) -> some View {
+        let onShelf = downloadStore.preferredReadableRecord(bookId: stats.bookId) != nil
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("我的阅读档案", systemImage: "chart.bar.doc.horizontal")
+                    .font(.system(.headline, design: .serif, weight: .bold))
+                Spacer()
+                if !onShelf {
+                    Text("已移出书架 · 记录保留")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("阅读进度")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(stats.progressPercentage)%")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(stats.currentStatus == .finished ? .green : FolioTheme.accent)
+                }
+                ProgressView(value: stats.currentProgress)
+                    .tint(stats.currentStatus == .finished ? .green : FolioTheme.accent)
+                if let ch = stats.currentChapterTitle, !ch.isEmpty {
+                    Text("当前章节：\(ch)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 10) {
+                telemetryMiniStat(title: "累计时长", value: stats.formattedTotalDuration)
+                telemetryMiniStat(title: "阅读次数", value: "\(max(1, stats.sessionCount)) 次 · \(max(1, stats.readingDaysCount)) 天")
+                telemetryMiniStat(title: "书签 / 划线", value: "\(stats.bookmarks.count) / \(stats.highlights.count)")
+            }
+
+            if let lastRead = stats.lastReadAt {
+                let rel = RelativeDateTimeFormatter()
+                let _ = { rel.locale = Locale(identifier: "zh_CN"); rel.unitsStyle = .short }()
+                HStack(spacing: 6) {
+                    Image(systemName: "clock")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("最近阅读：\(rel.localizedString(for: lastRead, relativeTo: Date()))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let period = stats.preferredReadingPeriod {
+                        Text("· 偏好\(period)阅读")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .liquidGlassCard(cornerRadius: 22, padding: 16)
+        .padding(.horizontal, 20)
+    }
+
+    private func telemetryMiniStat(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.secondary.opacity(0.08))
+        )
+    }
+
     private func downloadButtonLabel(for book: BookDetail, singleFormat: BookFormat?) -> some View {
         let alreadySaved = singleFormat.flatMap { downloadStore.existingRecord(bookId: book.id, format: $0.format) } != nil
-        return HStack(spacing: 8) {
-            Image(systemName: alreadySaved ? "checkmark.circle.fill" : "arrow.down.circle.fill")
-                .font(.body.weight(.semibold))
-            Text(alreadySaved ? "重新下载" : "下载书籍")
+        return HStack(spacing: 7) {
+            Image(systemName: alreadySaved ? "checkmark.circle.fill" : "arrow.down.circle")
+                .font(.subheadline.weight(.semibold))
+            Text(alreadySaved ? "重新下载" : "下载到书架")
                 .font(.subheadline.weight(.semibold))
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(.primary)
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 14)
-        .liquidGlassCapsule(isSelected: true)
+        .padding(.vertical, 12)
+        .liquidGlassCapsule()
     }
 
     private var shareButtonLabel: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Image(systemName: "square.and.arrow.up")
-                .font(.body.weight(.semibold))
+                .font(.subheadline.weight(.semibold))
             Text("分享")
                 .font(.subheadline.weight(.semibold))
         }
         .foregroundStyle(.primary)
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
         .liquidGlassCapsule()
     }
 
@@ -866,14 +1021,26 @@ struct BookDetailView: View {
         do {
             let fetched = try await appState.api.fetchBookDetail(id: bookId, forceRefresh: forceRefresh)
             detail = fetched
+
+            let serverStatus = ReadStatusOption.resolve(
+                readStatus: fetched.readStatus,
+                read: fetched.read,
+                inProgress: fetched.inProgress
+            )
+            analyticsStore.upsertBookMetadata(
+                bookId: fetched.id,
+                title: fetched.title,
+                authors: fetched.authors.map(\.name),
+                tags: fetched.tags.map(\.name),
+                seriesName: fetched.series?.name,
+                seriesIndex: fetched.seriesIndex,
+                publisher: fetched.publishers.first?.name,
+                serverStatus: serverStatus
+            )
             if let override = appState.readStatusOverrides[bookId] {
                 currentReadStatus = override
             } else {
-                currentReadStatus = ReadStatusOption.resolve(
-                    readStatus: fetched.readStatus,
-                    read: fetched.read,
-                    inProgress: fetched.inProgress
-                )
+                currentReadStatus = analyticsStore.effectiveStatus(for: bookId, serverFallback: serverStatus)
             }
 
             async let coverTask: (UIImage?, Data?) = {
@@ -907,9 +1074,16 @@ struct BookDetailView: View {
         defer { isUpdatingReadStatus = false }
 
         do {
-            try await appState.updateReadStatus(bookId: bookId, status: newStatus)
+            try await appState.updateReadStatus(
+                bookId: bookId,
+                status: newStatus,
+                isManual: true,
+                title: detail?.title ?? "",
+                authors: detail?.authors.map(\.name) ?? [],
+                tags: detail?.tags.map(\.name) ?? []
+            )
             FolioHaptics.success()
-            showToast("已设为「\(newStatus.title)」")
+            showToast(newStatus == .finished ? "已设为「已读」（已永久锁定）" : "已设为「\(newStatus.title)」")
         } catch {
             currentReadStatus = previous
             FolioHaptics.error()
@@ -917,16 +1091,58 @@ struct BookDetailView: View {
         }
     }
 
-    /// Automatically marks an unread book as "in_progress" upon download or share,
-    /// while preserving "finished" (and any non-unread) status unchanged.
-    private func autoMarkInProgressIfUnread() async {
-        guard currentReadStatus == .unread else { return }
-        currentReadStatus = .inProgress
+    private func performReadNow(book: BookDetail) async {
+        analyticsStore.upsertBookMetadata(
+            bookId: book.id,
+            title: book.title,
+            authors: book.authors.map(\.name),
+            tags: book.tags.map(\.name),
+            seriesName: book.series?.name,
+            seriesIndex: book.seriesIndex,
+            publisher: book.publishers.first?.name,
+            serverStatus: currentReadStatus
+        )
+
+        if let local = downloadStore.preferredReadableRecord(bookId: book.id) {
+            appState.openReader(for: local)
+            return
+        }
+
+        guard let format = preferredReadableFormat(for: book) else {
+            showToast("暂无可阅读的电子书格式")
+            return
+        }
+
+        activeDownloadFormat = format.format
+        downloadProgress = 0.05
+        defer {
+            activeDownloadFormat = nil
+            downloadProgress = 0
+        }
+
+        let fallbackName = "\(book.title) - \(book.authorsDisplay).\(format.format.lowercased())"
         do {
-            try await appState.updateReadStatus(bookId: bookId, status: .inProgress)
+            let (tempURL, suggestedName) = try await appState.api.downloadBook(
+                downloadPath: format.downloadUrl,
+                fallbackFileName: fallbackName
+            ) { progress in
+                downloadProgress = max(0.05, progress)
+            }
+
+            let record = try downloadStore.saveBook(
+                book: book,
+                format: format.format,
+                tempFileURL: tempURL,
+                suggestedFileName: suggestedName,
+                coverData: coverData,
+                action: .read
+            )
+
+            FolioHaptics.success()
+            appState.openReader(for: record)
         } catch {
-            // Keep optimistic state minimal; silently revert only if server explicitly refused
-            currentReadStatus = .unread
+            FolioHaptics.error()
+            showToast("下载阅读文件失败：\(error.localizedDescription)")
         }
     }
 
@@ -957,15 +1173,24 @@ struct BookDetailView: View {
             )
 
             let wasUnread = (currentReadStatus == .unread)
-            await autoMarkInProgressIfUnread()
+            analyticsStore.recordDownloadOrShareAction(
+                bookId: book.id,
+                title: book.title,
+                authors: book.authors.map(\.name),
+                tags: book.tags.map(\.name),
+                serverStatus: currentReadStatus
+            )
+            if wasUnread {
+                currentReadStatus = .inProgress
+            }
 
             FolioHaptics.success()
             if shareAfter {
                 shareItemURL = downloadStore.localFileURL(for: record)
                 showShareSheet = true
-                showToast(wasUnread ? "已保存至下载历史，自动标记为「在读」" : "已保存至下载历史并准备分享")
+                showToast(wasUnread ? "已收入书架，自动标记为「在读」" : "已收入书架并准备分享")
             } else {
-                showToast(wasUnread ? "下载完成，已自动标记为「在读」" : "下载完成，已加入下载历史")
+                showToast(wasUnread ? "已收入书架，自动标记为「在读」" : "已保存至本地书架")
             }
         } catch {
             FolioHaptics.error()
@@ -977,8 +1202,15 @@ struct BookDetailView: View {
         if let existing = downloadStore.existingRecord(bookId: book.id, format: format.format) {
             downloadStore.markShared(existing)
             let wasUnread = (currentReadStatus == .unread)
-            await autoMarkInProgressIfUnread()
+            analyticsStore.recordDownloadOrShareAction(
+                bookId: book.id,
+                title: book.title,
+                authors: book.authors.map(\.name),
+                tags: book.tags.map(\.name),
+                serverStatus: currentReadStatus
+            )
             if wasUnread {
+                currentReadStatus = .inProgress
                 showToast("已自动标记为「在读」")
             }
             shareItemURL = downloadStore.localFileURL(for: existing)

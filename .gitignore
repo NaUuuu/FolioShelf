@@ -6,3 +6,7 @@ Payload/
 *.xcworkspace/
 xcuserdata/
 DerivedData/
+FolioShelf/Resources/Fonts/*.woff2
+FolioShelf/Resources/Fonts/*.woff
+FolioShelf/Resources/Fonts/*.ttf
+FolioShelf/Resources/Fonts/*.otf

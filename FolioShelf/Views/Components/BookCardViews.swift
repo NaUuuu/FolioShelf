@@ -99,9 +99,12 @@ struct CompactBookCard: View {
     var coverWidth: CGFloat? = nil
 
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var analyticsStore: ReadingAnalyticsStore
 
     var body: some View {
         let status = appState.effectiveReadStatus(for: book)
+        let stats = analyticsStore.stats(for: book.id)
+        let progress = stats?.currentProgress ?? 0
         VStack(alignment: .leading, spacing: 7) {
             ZStack(alignment: .topTrailing) {
                 BookCoverView(
@@ -121,6 +124,24 @@ struct CompactBookCard: View {
                         .background(Circle().fill(color.opacity(0.92)))
                         .padding(5)
                 }
+
+                if progress > 0.01 && progress < 0.995 {
+                    VStack {
+                        Spacer()
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.black.opacity(0.35))
+                                Capsule()
+                                    .fill(FolioTheme.accent)
+                                    .frame(width: max(4, geo.size.width * CGFloat(progress)))
+                            }
+                        }
+                        .frame(height: 3.5)
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 5)
+                    }
+                }
             }
 
             VStack(alignment: .leading, spacing: 2.5) {
@@ -128,6 +149,11 @@ struct CompactBookCard: View {
                     Text(badgeText)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(badgeTint)
+                        .lineLimit(1)
+                } else if let st = stats, st.hasAnyReadingActivity {
+                    Text(st.currentStatus == .finished ? "已读 · \(st.formattedTotalDuration)" : "已读 \(st.progressPercentage)%")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(st.currentStatus == .finished ? .green : FolioTheme.accent)
                         .lineLimit(1)
                 }
 
@@ -155,9 +181,11 @@ struct CompactBookCard: View {
 struct BookListRow: View {
     let book: BookSummary
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var analyticsStore: ReadingAnalyticsStore
 
     var body: some View {
         let status = appState.effectiveReadStatus(for: book)
+        let stats = analyticsStore.stats(for: book.id)
         HStack(spacing: 14) {
             BookCoverView(
                 coverPath: book.coverUrl,
@@ -197,6 +225,18 @@ struct BookListRow: View {
                     }
                     if book.formats.count > 2 {
                         FormatBadgePill(text: "+\(book.formats.count - 2)")
+                    }
+                }
+
+                if let st = stats, st.hasAnyReadingActivity {
+                    HStack(spacing: 6) {
+                        ProgressView(value: st.currentProgress)
+                            .tint(st.currentStatus == .finished ? .green : FolioTheme.accent)
+                            .frame(maxWidth: 90)
+                        Text("\(st.progressPercentage)% · \(st.formattedTotalDuration)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
             }

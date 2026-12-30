@@ -153,16 +153,16 @@ struct SettingsView: View {
                     )
                 }
 
-                Section("下载历史与缓存") {
+                Section("书架与缓存") {
                     Stepper(
-                        "最多保存 \(downloadStore.maxHistoryCount) 本书",
+                        "书架最多保存 \(downloadStore.maxHistoryCount) 本书",
                         value: $downloadStore.maxHistoryCount,
                         in: 1...500,
                         step: 5
                     )
 
                     HStack {
-                        Text("当前已保存")
+                        Text("当前书架本地文件")
                         Spacer()
                         Text("\(downloadStore.records.count) 本 · \(downloadStore.formattedTotalDiskUsage)")
                             .foregroundStyle(.secondary)
