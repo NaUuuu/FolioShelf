@@ -106,6 +106,7 @@ struct BookReaderView: View {
     @State private var hoveredIllustration: BookIllustration? = nil
     @State private var hoveredIllusImage: UIImage? = nil
     @State private var scrubDwellExcerpt: String? = nil
+    @State private var isScrubExcerptPinned: Bool = false
     @State private var scrubDwellTask: Task<Void, Never>? = nil
     @State private var chapterPlainTextCache: [Int: String] = [:]
     @State private var preScrubAnchor: ScrubReturnAnchor? = nil
@@ -716,6 +717,8 @@ struct BookReaderView: View {
                             illustrations: book.allIllustrations,
                             onScrubChanged: { newProgress, snappedIllus in
                                 if !isScrubbing {
+                                    isScrubExcerptPinned = false
+                                    scrubDwellExcerpt = nil
                                     preScrubAnchor = ScrubReturnAnchor(
                                         chapterIndex: book.isPDF ? 0 : bridge.currentChapterIndex,
                                         pageInChapter: book.isPDF ? pdfCurrentPage : bridge.currentPage,
@@ -733,18 +736,18 @@ struct BookReaderView: View {
                                         FolioHaptics.selection()
                                         hoveredIllusImage = UIImage(contentsOfFile: illus.imageURL.path)
                                         scrubDwellTask?.cancel()
-                                        scrubDwellExcerpt = nil
                                     } else {
                                         hoveredIllusImage = nil
                                     }
                                 }
 
                                 if snappedIllus == nil {
-                                    scheduleScrubDwellPreview(for: newProgress, in: book)
+                                    updateScrubPreview(for: newProgress, in: book)
                                 }
                             },
                             onScrubEnded: { finalProgress, snappedIllus in
                                 scrubDwellTask?.cancel()
+                                isScrubExcerptPinned = false
                                 scrubDwellExcerpt = nil
                                 isScrubbing = false
 
@@ -840,6 +843,7 @@ struct BookReaderView: View {
             .padding(.horizontal, 36)
         } else {
             let previewTitle = chapterTitle(forProgress: scrubProgress, in: book)
+            let showExpanded = isScrubExcerptPinned || (scrubDwellExcerpt?.isEmpty == false)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text(previewTitle)
@@ -852,33 +856,52 @@ struct BookReaderView: View {
                         .foregroundStyle(FolioTheme.accent)
                 }
 
-                if let excerpt = scrubDwellExcerpt, !excerpt.isEmpty {
+                if showExpanded {
                     Divider()
-                    Text(excerpt)
+                    Text((scrubDwellExcerpt?.isEmpty == false) ? (scrubDwellExcerpt ?? "") : "（本页暂无文字预览）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineSpacing(3)
                         .lineLimit(3)
+                        .frame(maxWidth: .infinity, minHeight: 50, alignment: .topLeading)
                         .multilineTextAlignment(.leading)
-                        .transition(.opacity)
                 }
             }
-            .frame(maxWidth: scrubDwellExcerpt != nil ? 290 : 220, alignment: .leading)
+            .frame(maxWidth: showExpanded ? 296 : 224, alignment: .leading)
             .padding(.horizontal, 15)
             .padding(.vertical, 10)
             .liquidGlassCard(cornerRadius: 18, padding: 0)
-            .animation(.easeOut(duration: 0.16), value: scrubDwellExcerpt)
+            .animation(.easeOut(duration: 0.18), value: showExpanded)
         }
     }
 
-    // MARK: - Scrubber Dwell Preview & Return Logic
+    // MARK: - Scrubber Dwell Preview (Latched Once Triggered Until Finger Release) & Return Logic
 
-    private func scheduleScrubDwellPreview(for progress: Double, in book: ParsedBook) {
+    private func updateScrubPreview(for progress: Double, in book: ParsedBook) {
+        // Fast synchronous path when preview window is already pinned & chapter plain text is cached
+        if isScrubExcerptPinned && !book.isPDF {
+            if let targetChapter = book.chapters.first(where: { progress >= $0.startGlobalProgress && progress <= $0.endGlobalProgress })
+                    ?? (progress >= 1.0 ? book.chapters.last : book.chapters.first),
+               let cached = chapterPlainTextCache[targetChapter.index] {
+                scrubDwellTask?.cancel()
+                let span = max(0.0001, targetChapter.endGlobalProgress - targetChapter.startGlobalProgress)
+                let localRatio = min(1.0, max(0.0, (progress - targetChapter.startGlobalProgress) / span))
+                scrubDwellExcerpt = cached.isEmpty ? "" : Self.excerptAround(ratio: localRatio, in: cached, maxLength: 84)
+                return
+            }
+        }
+
+        let alreadyPinned = isScrubExcerptPinned
         scrubDwellTask?.cancel()
-        scrubDwellExcerpt = nil
+        if !alreadyPinned {
+            scrubDwellExcerpt = nil
+        }
 
         scrubDwellTask = Task {
-            try? await Task.sleep(nanoseconds: 220_000_000)
+            // Wait 220ms only for the initial dwell trigger; once pinned, update live without delay!
+            if !alreadyPinned {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+            }
             guard !Task.isCancelled, isScrubbing, hoveredIllustration == nil else { return }
 
             if book.isPDF, let pdfURL = book.pdfURL {
@@ -893,7 +916,8 @@ struct BookReaderView: View {
                     return cleaned.count > 84 ? String(cleaned.prefix(84)) + "…" : cleaned
                 }.value
                 guard !Task.isCancelled, isScrubbing else { return }
-                if !snippet.isEmpty {
+                if !snippet.isEmpty || alreadyPinned {
+                    isScrubExcerptPinned = true
                     scrubDwellExcerpt = snippet
                 }
                 return
@@ -923,9 +947,10 @@ struct BookReaderView: View {
                 plainText = extracted
             }
 
-            guard !Task.isCancelled, isScrubbing, !plainText.isEmpty else { return }
-            let excerpt = Self.excerptAround(ratio: localRatio, in: plainText, maxLength: 82)
-            if !excerpt.isEmpty {
+            guard !Task.isCancelled, isScrubbing else { return }
+            let excerpt = plainText.isEmpty ? "" : Self.excerptAround(ratio: localRatio, in: plainText, maxLength: 84)
+            if !excerpt.isEmpty || alreadyPinned {
+                isScrubExcerptPinned = true
                 scrubDwellExcerpt = excerpt
             }
         }
