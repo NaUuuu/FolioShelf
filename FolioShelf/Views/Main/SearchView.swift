@@ -20,6 +20,10 @@ struct SearchView: View {
     @AppStorage("folioshelf.library.isGrid") private var isGridView: Bool = true
     @State private var recentQueries: [String] = []
     @State private var debounceTask: Task<Void, Never>?
+    @State private var historyCommitTask: Task<Void, Never>?
+    @State private var lastAutoSavedTermInSession: String? = nil
+    @State private var lastSearchedQuery: String = ""
+    @FocusState private var isSearchFocused: Bool
 
     // Advanced Search
     @State private var showAdvancedSheet: Bool = false
@@ -81,6 +85,7 @@ struct SearchView: View {
                 .padding(.bottom, 108)
             }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showAdvancedSheet) {
@@ -96,6 +101,10 @@ struct SearchView: View {
             .onAppear {
                 loadRecentQueries()
             }
+            .onDisappear {
+                // Reliable hook when pushing BookDetailView via NavigationLink
+                commitSettledQueryToHistoryIfEligible(requireResults: true)
+            }
             .onReceive(refreshPublisher) {
                 withAnimation(.easeOut(duration: 0.25)) {
                     scrollProxy.scrollTo("SEARCH_TOP", anchor: .top)
@@ -104,14 +113,23 @@ struct SearchView: View {
                     Task { await executeSearch(page: 1, forceRefresh: true) }
                 }
             }
+            .onChange(of: isSearchFocused) { wasFocused, nowFocused in
+                if wasFocused && !nowFocused {
+                    // Keyboard dismissed while viewing results -> commit valid settled query
+                    commitSettledQueryToHistoryIfEligible(requireResults: true)
+                }
+            }
             .onChange(of: query) { _, newValue in
                 debounceTask?.cancel()
+                historyCommitTask?.cancel()
                 // Ignore uncommitted iOS Pinyin IME composition strings (marked with U+2006 six-per-em space)
                 if newValue.contains("\u{2006}") {
                     return
                 }
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
+                    lastAutoSavedTermInSession = nil
+                    lastSearchedQuery = ""
                     if activeAdvancedPayload == nil {
                         results = []
                         totalCount = 0
@@ -123,7 +141,6 @@ struct SearchView: View {
                 debounceTask = Task {
                     try? await Task.sleep(nanoseconds: 420_000_000)
                     guard !Task.isCancelled else { return }
-                    // Never pollute Recent Searches during live typing; only save on explicit submit or opening a result!
                     await executeSearch(page: 1, forceRefresh: false, recordToHistory: false)
                 }
             }
@@ -168,10 +185,12 @@ struct SearchView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
             TextField("书名、作者、系列、标签…", text: $query)
+                .focused($isSearchFocused)
                 .submitLabel(.search)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .onSubmit {
+                    historyCommitTask?.cancel()
                     let cleaned = sanitizeQuery(query)
                     if !cleaned.isEmpty {
                         query = cleaned
@@ -181,6 +200,9 @@ struct SearchView: View {
                 }
             if !query.isEmpty {
                 Button {
+                    commitSettledQueryToHistoryIfEligible(requireResults: true)
+                    historyCommitTask?.cancel()
+                    lastAutoSavedTermInSession = nil
                     query = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -205,7 +227,9 @@ struct SearchView: View {
                         Spacer()
                         Button("清除") {
                             recentQueries = []
+                            lastAutoSavedTermInSession = nil
                             UserDefaults.standard.removeObject(forKey: Self.recentKey)
+                            appState.backupManager.scheduleAutoBackup(appState: appState)
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -217,7 +241,9 @@ struct SearchView: View {
                             HStack(spacing: 4) {
                                 Button {
                                     FolioHaptics.light()
+                                    lastAutoSavedTermInSession = nil
                                     query = term
+                                    isSearchFocused = false
                                     saveRecentQuery(term)
                                     Task { await executeSearch(page: 1, forceRefresh: false, recordToHistory: true) }
                                 } label: {
@@ -362,9 +388,6 @@ struct SearchView: View {
                                 CompactBookCard(book: book)
                             }
                             .buttonStyle(.plain)
-                            .simultaneousGesture(TapGesture().onEnded {
-                                commitCurrentQueryToHistoryIfValid()
-                            })
                             .onAppear { loadMoreIfNeeded(book) }
                         }
                     }
@@ -376,9 +399,6 @@ struct SearchView: View {
                                 BookListRow(book: book)
                             }
                             .buttonStyle(.plain)
-                            .simultaneousGesture(TapGesture().onEnded {
-                                commitCurrentQueryToHistoryIfValid()
-                            })
                             .onAppear { loadMoreIfNeeded(book) }
                         }
                     }
@@ -407,6 +427,7 @@ struct SearchView: View {
 
         do {
             let resp: BookListResponse
+            var searchedTerm: String? = nil
             if var adv = activeAdvancedPayload, !adv.isEmpty {
                 adv.sort = selectedSort.rawValue
                 adv.page = page
@@ -415,6 +436,7 @@ struct SearchView: View {
             } else {
                 let trimmed = sanitizeQuery(query)
                 guard !trimmed.isEmpty else { return }
+                searchedTerm = trimmed
                 if page == 1 && recordToHistory {
                     saveRecentQuery(trimmed)
                 }
@@ -429,6 +451,9 @@ struct SearchView: View {
 
             if page == 1 {
                 results = resp.items
+                if let searchedTerm {
+                    lastSearchedQuery = searchedTerm
+                }
             } else {
                 let existing = Set(results.map(\.id))
                 results.append(contentsOf: resp.items.filter { !existing.contains($0.id) })
@@ -436,6 +461,17 @@ struct SearchView: View {
             currentPage = page
             totalCount = resp.total
             hasMore = results.count < resp.total && !resp.items.isEmpty
+
+            // Schedule settled auto-commit (1.5s dwell) ONLY when results > 0 and no uncommitted Pinyin composition
+            if page == 1, !recordToHistory, let searchedTerm, resp.total > 0, !query.contains("\u{2006}") {
+                historyCommitTask?.cancel()
+                historyCommitTask = Task {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    guard !query.contains("\u{2006}"), sanitizeQuery(query) == searchedTerm, totalCount > 0 else { return }
+                    saveRecentQuery(searchedTerm)
+                }
+            }
         } catch {
             if page == 1 {
                 errorMessage = error.localizedDescription
@@ -456,10 +492,14 @@ struct SearchView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func commitCurrentQueryToHistoryIfValid() {
+    private func commitSettledQueryToHistoryIfEligible(requireResults: Bool) {
         guard !query.contains("\u{2006}") else { return }
         let cleaned = sanitizeQuery(query)
         guard !cleaned.isEmpty else { return }
+        if requireResults {
+            // Only auto-commit if this exact query actually produced results (filters out unfinished Pinyin letters)
+            guard totalCount > 0, lastSearchedQuery == cleaned else { return }
+        }
         saveRecentQuery(cleaned)
     }
 
@@ -471,15 +511,33 @@ struct SearchView: View {
     private func saveRecentQuery(_ term: String) {
         let cleaned = sanitizeQuery(term)
         guard !cleaned.isEmpty else { return }
-        var list = recentQueries.filter { $0.lowercased() != cleaned.lowercased() }
+        let lower = cleaned.lowercased()
+        var list = recentQueries.filter { $0.lowercased() != lower }
+
+        // In-place session coalescing: extending "哈利" -> "哈利波特" (or backspacing a typo) replaces the prior partial term
+        if let prev = lastAutoSavedTermInSession {
+            let prevLower = prev.lowercased()
+            if prevLower != lower && (lower.hasPrefix(prevLower) || prevLower.hasPrefix(lower)) {
+                list.removeAll { $0.lowercased() == prevLower }
+            }
+        }
+
         list.insert(cleaned, at: 0)
-        recentQueries = Array(list.prefix(12))
+        let updated = Array(list.prefix(12))
+        lastAutoSavedTermInSession = cleaned
+        guard updated != recentQueries else { return }
+        recentQueries = updated
         UserDefaults.standard.set(recentQueries, forKey: Self.recentKey)
+        appState.backupManager.scheduleAutoBackup(appState: appState)
     }
 
     private func deleteRecentQuery(_ term: String) {
         recentQueries.removeAll { $0 == term }
+        if lastAutoSavedTermInSession == term {
+            lastAutoSavedTermInSession = nil
+        }
         UserDefaults.standard.set(recentQueries, forKey: Self.recentKey)
+        appState.backupManager.scheduleAutoBackup(appState: appState)
     }
 }
 
