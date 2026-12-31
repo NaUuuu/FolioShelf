@@ -14,7 +14,6 @@ struct DownloadsView: View {
     @State private var searchText: String = ""
     @State private var shareURL: URL?
     @State private var showShareSheet: Bool = false
-    @State private var showClearConfirm: Bool = false
     @State private var showLimitSheet: Bool = false
     @State private var showCleanupSheet: Bool = false
 
@@ -117,17 +116,6 @@ struct DownloadsView: View {
                     .environmentObject(analyticsStore)
                     .presentationDetents([.large])
             }
-            .alert("清空未锁定的书架文件", isPresented: $showClearConfirm) {
-                Button("取消", role: .cancel) {}
-                Button("清空未锁定书籍", role: .destructive) {
-                    FolioHaptics.medium()
-                    withAnimation {
-                        downloadStore.clearAll(keepLocked: true)
-                    }
-                }
-            } message: {
-                Text("将删除书架上所有未锁定的本地电子书文件以释放空间（已锁定的书籍会保留），且所有阅读进度、时长与阅读记录都会永久保留在书库中。")
-            }
         }
     }
 
@@ -144,38 +132,24 @@ struct DownloadsView: View {
             }
             Spacer()
             if !downloadStore.records.isEmpty {
-                HStack(spacing: 8) {
-                    Button {
-                        FolioHaptics.light()
-                        showCleanupSheet = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "wand.and.stars")
-                                .font(.caption.weight(.semibold))
-                            Text("智能清理")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .foregroundStyle(FolioTheme.accent)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .liquidGlassCapsule()
+                Button {
+                    FolioHaptics.light()
+                    showCleanupSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.caption.weight(.semibold))
+                        Text("智能清理")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        showClearConfirm = true
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.red)
-                            .frame(width: 34, height: 34)
-                            .liquidGlassCapsule()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清空书架")
+                    .foregroundStyle(FolioTheme.accent)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
                 }
+                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 20)
