@@ -958,7 +958,7 @@ struct HistoryLimitSheet: View {
                     Text("\(downloadStore.maxHistoryCount) 本")
                         .font(.system(size: 40, weight: .bold, design: .rounded))
                         .foregroundStyle(FolioTheme.accent)
-                    Text("超过此数量时，将自动删除最早保存的书架文件（阅读记录仍会永久保留）")
+                    Text("超过此数量时，将按智能清理算法优先移除最不可能再读的书籍（阅读记录仍会永久保留）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

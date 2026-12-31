@@ -16,6 +16,8 @@ final class ReadingAnalyticsStore: ObservableObject {
     var onStatusSyncNeeded: ((Int, ReadStatusOption) -> Void)?
 
     private let storageURL: URL
+    private let persistQueue = DispatchQueue(label: "com.nauuuu.folioshelf.analytics.persist", qos: .utility)
+    private var pendingPersistTask: Task<Void, Never>?
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -189,7 +191,7 @@ final class ReadingAnalyticsStore: ObservableObject {
         }
 
         statsByBookId[bookId] = entry
-        persist()
+        persist(immediate: false)
 
         if let newStatus = statusChangedTo {
             onStatusSyncNeeded?(bookId, newStatus)
@@ -765,9 +767,30 @@ final class ReadingAnalyticsStore: ObservableObject {
         statsByBookId = decoded
     }
 
-    private func persist() {
-        if let data = try? JSONEncoder().encode(statsByBookId) {
-            try? data.write(to: storageURL, options: .atomic)
+    private func persist(immediate: Bool = true) {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+
+        let url = storageURL
+        if immediate {
+            let snapshot = statsByBookId
+            persistQueue.async {
+                if let data = try? JSONEncoder().encode(snapshot) {
+                    try? data.write(to: url, options: .atomic)
+                }
+            }
+        } else {
+            // Coalesce frequent page-turn saves off the main thread so animations stay locked at 120fps
+            pendingPersistTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                guard let self, !Task.isCancelled else { return }
+                let snapshot = self.statsByBookId
+                self.persistQueue.async {
+                    if let data = try? JSONEncoder().encode(snapshot) {
+                        try? data.write(to: url, options: .atomic)
+                    }
+                }
+            }
         }
     }
 }

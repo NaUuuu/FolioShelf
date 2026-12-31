@@ -255,11 +255,32 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             overflow: hidden;
             background: var(--bg);
         }
+        #reader-scale-box {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            transform-origin: 50% 50%;
+            will-change: transform;
+            backface-visibility: hidden;
+            -webkit-backface-visibility: hidden;
+        }
         #reader-stage {
             position: relative;
             width: 100%;
             height: 100%;
             will-change: transform, opacity;
+            backface-visibility: hidden;
+            -webkit-backface-visibility: hidden;
+        }
+        #card-dim-scrim {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            background: #000000;
+            opacity: 0;
+            z-index: 20;
+            display: none;
+            will-change: opacity;
         }
         #reader-content, #turn-clone-content {
             padding: 64px var(--pad-x) 62px var(--pad-x);
@@ -366,13 +387,21 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             inset: 0;
             overflow: hidden;
             background: var(--bg);
-            will-change: clip-path, opacity;
+            will-change: transform, clip-path, opacity;
+            backface-visibility: hidden;
+            -webkit-backface-visibility: hidden;
+        }
+        #turn-page-clip.card-active {
+            box-shadow: 12px 0 38px rgba(0, 0, 0, 0.24), 2px 0 8px rgba(0, 0, 0, 0.12);
+            border-right: 0.5px solid rgba(128, 128, 128, 0.18);
         }
         #turn-clone-stage {
             position: relative;
             width: 100%;
             height: 100%;
             will-change: transform;
+            backface-visibility: hidden;
+            -webkit-backface-visibility: hidden;
         }
         #curl-inner-crease {
             position: absolute;
@@ -421,10 +450,13 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
         </head>
         <body class="\(isScrollMode ? "scroll-mode" : "paginated")">
         <div id="reader-viewport">
-            <div id="reader-stage">
-                <article id="reader-content" class="reader-article">\(bodyHTML)</article>
+            <div id="reader-scale-box">
+                <div id="reader-stage">
+                    <article id="reader-content" class="reader-article">\(bodyHTML)</article>
+                </div>
             </div>
         </div>
+        <div id="card-dim-scrim" aria-hidden="true"></div>
         <div id="turn-overlay" aria-hidden="true">
             <div id="turn-page-clip">
                 <div id="turn-clone-stage">
@@ -442,20 +474,23 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             let currentPage = 0;
             let totalPages = 1;
             let pageWidth = window.innerWidth;
+            let currentStageX = 0;
             let touchStartX = 0, touchStartY = 0, touchDeltaX = 0, touchStartTime = 0, isDraggingHorizontal = false;
 
-            // Active animation & interactive drag state for Curl / Fade / Slide
+            // Active animation & interactive drag state for Slide / Card / Curl / Fade
             let activeRaf = 0;
             let activeFinishCb = null;
-            let dragMode = null;       // 'slide' | 'curl' | 'fade'
+            let dragMode = null;       // 'slide' | 'card' | 'curl' | 'fade'
             let dragDir = null;        // 'next' | 'prev'
             let dragTargetPage = 0;
             let dragProgress = 0;      // 0..1
             let cloneSynced = false;
 
             const viewport = document.getElementById('reader-viewport');
+            const scaleBox = document.getElementById('reader-scale-box');
             const stage = document.getElementById('reader-stage');
             const content = document.getElementById('reader-content');
+            const cardDimScrim = document.getElementById('card-dim-scrim');
             const turnOverlay = document.getElementById('turn-overlay');
             const turnPageClip = document.getElementById('turn-page-clip');
             const turnCloneStage = document.getElementById('turn-clone-stage');
@@ -478,16 +513,23 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
             }
 
             function setStageImmediate(pageIdx) {
+                currentStageX = -pageIdx * pageWidth;
+                scaleBox.style.transform = 'scale(1)';
                 stage.style.transition = 'none';
                 stage.style.opacity = '1';
-                stage.style.transform = 'translate3d(' + (-pageIdx * pageWidth) + 'px, 0, 0)';
+                stage.style.transform = 'translate3d(' + currentStageX + 'px, 0, 0)';
             }
 
             function hideOverlay() {
                 turnOverlay.style.display = 'none';
+                turnPageClip.className = '';
+                turnPageClip.style.transform = 'translate3d(0px, 0, 0)';
                 turnPageClip.style.clipPath = 'none';
                 turnPageClip.style.webkitClipPath = 'none';
                 turnPageClip.style.opacity = '1';
+                scaleBox.style.transform = 'scale(1)';
+                cardDimScrim.style.display = 'none';
+                cardDimScrim.style.opacity = '0';
                 curlCrease.style.display = 'none';
                 curlBackFlap.style.display = 'none';
                 curlCastShadow.style.display = 'none';
@@ -507,12 +549,22 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 }
             }
 
+            // Render a single frame of Apple Books stacked Card slide (cardX in [-pageWidth ... 0])
+            function renderCardFrame(cardX) {
+                const clampedX = Math.max(-pageWidth, Math.min(0, cardX));
+                const revealRatio = Math.min(1, Math.max(0, -clampedX / Math.max(1, pageWidth)));
+                turnPageClip.style.transform = 'translate3d(' + clampedX.toFixed(2) + 'px, 0, 0)';
+                const underScale = 0.955 + 0.045 * revealRatio;
+                scaleBox.style.transform = 'scale(' + underScale.toFixed(4) + ')';
+                const dimAlpha = 0.14 * (1 - revealRatio);
+                cardDimScrim.style.opacity = dimAlpha.toFixed(3);
+            }
+
             // Render a single frame of the realistic physical page-curl at fold coordinate foldX (0..pageWidth)
             function renderCurlFrame(foldX) {
                 const clampedX = Math.max(0, Math.min(pageWidth, foldX));
                 const rightClip = Math.max(0, pageWidth - clampedX);
                 const ratio = clampedX / Math.max(1, pageWidth);
-                // Intensity peaks mid-page and eases smoothly to 0 at flat edges
                 const arc = Math.sin(ratio * Math.PI);
                 const flapWidth = Math.round(22 + 52 * arc);
 
@@ -552,8 +604,8 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
 
                 function tick(now) {
                     const t = Math.min(1, Math.max(0, (now - start) / Math.max(1, durationMs)));
-                    // Smooth cubic ease-out for natural paper settle
-                    const eased = 1 - Math.pow(1 - t, 3);
+                    // Quartic ease-out for silky Apple Books deceleration at 120fps
+                    const eased = 1 - Math.pow(1 - t, 4);
                     onStep(fromVal + (toVal - fromVal) * eased);
                     if (t < 1) {
                         activeRaf = requestAnimationFrame(tick);
@@ -564,42 +616,85 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 activeRaf = requestAnimationFrame(tick);
             }
 
-            function startCurlTurn(fromPage, toPage, direction) {
+            function startCardTurn(fromPage, toPage, direction, shouldReport) {
                 cancelActiveAnimation();
                 ensureCloneSynced();
 
+                turnPageClip.className = 'card-active';
+                turnPageClip.style.clipPath = 'none';
+                turnPageClip.style.webkitClipPath = 'none';
+                turnPageClip.style.opacity = '1';
+                curlCrease.style.display = 'none';
+                curlBackFlap.style.display = 'none';
+                curlCastShadow.style.display = 'none';
+                cardDimScrim.style.display = 'block';
+
                 if (direction === 'next') {
-                    // Underlying page is the destination (stationary), top peeling page is fromPage
+                    // Underlying page is destination (rises & brightens), top card is fromPage gliding left
+                    setStageImmediate(toPage);
+                    turnCloneStage.style.transform = 'translate3d(' + (-fromPage * pageWidth) + 'px, 0, 0)';
+                    turnOverlay.style.display = 'block';
+                    void turnCloneContent.offsetWidth;
+                    renderCardFrame(0);
+                    animateValue(0, -pageWidth, 310, renderCardFrame, () => {
+                        setStageImmediate(toPage);
+                        hideOverlay();
+                        if (shouldReport) reportState();
+                    });
+                } else {
+                    // Underlying page is fromPage (recedes subtly), previous card (toPage) glides in from left
+                    setStageImmediate(fromPage);
+                    turnCloneStage.style.transform = 'translate3d(' + (-toPage * pageWidth) + 'px, 0, 0)';
+                    turnOverlay.style.display = 'block';
+                    void turnCloneContent.offsetWidth;
+                    renderCardFrame(-pageWidth);
+                    animateValue(-pageWidth, 0, 310, renderCardFrame, () => {
+                        setStageImmediate(toPage);
+                        hideOverlay();
+                        if (shouldReport) reportState();
+                    });
+                }
+            }
+
+            function startCurlTurn(fromPage, toPage, direction, shouldReport) {
+                cancelActiveAnimation();
+                ensureCloneSynced();
+
+                turnPageClip.className = '';
+                turnPageClip.style.transform = 'translate3d(0px, 0, 0)';
+                if (direction === 'next') {
                     setStageImmediate(toPage);
                     turnCloneStage.style.transform = 'translate3d(' + (-fromPage * pageWidth) + 'px, 0, 0)';
                     turnOverlay.style.display = 'block';
                     void turnCloneContent.offsetWidth;
                     renderCurlFrame(pageWidth);
-                    animateValue(pageWidth, 0, 380, renderCurlFrame, () => {
+                    animateValue(pageWidth, 0, 360, renderCurlFrame, () => {
                         setStageImmediate(toPage);
                         hideOverlay();
+                        if (shouldReport) reportState();
                     });
                 } else {
-                    // Underlying page is fromPage (stationary), previous page (toPage) unrolls from left edge
                     setStageImmediate(fromPage);
                     turnCloneStage.style.transform = 'translate3d(' + (-toPage * pageWidth) + 'px, 0, 0)';
                     turnOverlay.style.display = 'block';
                     void turnCloneContent.offsetWidth;
                     renderCurlFrame(0);
-                    animateValue(0, pageWidth, 380, renderCurlFrame, () => {
+                    animateValue(0, pageWidth, 360, renderCurlFrame, () => {
                         setStageImmediate(toPage);
                         hideOverlay();
+                        if (shouldReport) reportState();
                     });
                 }
             }
 
-            function startFadeTurn(fromPage, toPage) {
+            function startFadeTurn(fromPage, toPage, shouldReport) {
                 cancelActiveAnimation();
                 ensureCloneSynced();
 
-                // Underlying stage immediately shows destination page; top ghost dissolves cleanly 1 -> 0
                 setStageImmediate(toPage);
                 turnCloneStage.style.transform = 'translate3d(' + (-fromPage * pageWidth) + 'px, 0, 0)';
+                turnPageClip.className = '';
+                turnPageClip.style.transform = 'translate3d(0px, 0, 0)';
                 curlCrease.style.display = 'none';
                 curlBackFlap.style.display = 'none';
                 curlCastShadow.style.display = 'none';
@@ -609,11 +704,26 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 turnOverlay.style.display = 'block';
                 void turnCloneContent.offsetWidth;
 
-                animateValue(1, 0, 290, (op) => {
+                animateValue(1, 0, 270, (op) => {
                     turnPageClip.style.opacity = op.toFixed(3);
                 }, () => {
                     setStageImmediate(toPage);
                     hideOverlay();
+                    if (shouldReport) reportState();
+                });
+            }
+
+            function startSlideTurn(fromX, toPage, durationMs, shouldReport) {
+                cancelActiveAnimation();
+                const targetX = -toPage * pageWidth;
+                stage.style.transition = 'none';
+                stage.style.opacity = '1';
+                animateValue(fromX, targetX, durationMs, (x) => {
+                    currentStageX = x;
+                    stage.style.transform = 'translate3d(' + x.toFixed(2) + 'px, 0, 0)';
+                }, () => {
+                    setStageImmediate(toPage);
+                    if (shouldReport) reportState();
                 });
             }
 
@@ -647,12 +757,12 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 reportState();
             }
 
-            function applyPageOffset(animated, direction, explicitFromPage) {
+            function applyPageOffset(animated, direction, explicitFromPage, shouldReportAfter) {
                 if (turnStyle === 'scroll') return;
-                const x = -currentPage * pageWidth;
                 if (!animated) {
                     cancelActiveAnimation();
                     setStageImmediate(currentPage);
+                    if (shouldReportAfter) reportState();
                     return;
                 }
                 const fromPage = typeof explicitFromPage === 'number'
@@ -661,21 +771,25 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
 
                 if (turnStyle === 'fade') {
                     if (fromPage !== currentPage) {
-                        startFadeTurn(fromPage, currentPage);
+                        startFadeTurn(fromPage, currentPage, !!shouldReportAfter);
+                    } else {
+                        setStageImmediate(currentPage);
+                    }
+                } else if (turnStyle === 'card') {
+                    if (fromPage !== currentPage) {
+                        startCardTurn(fromPage, currentPage, direction || (currentPage > fromPage ? 'next' : 'prev'), !!shouldReportAfter);
                     } else {
                         setStageImmediate(currentPage);
                     }
                 } else if (turnStyle === 'curl') {
                     if (fromPage !== currentPage) {
-                        startCurlTurn(fromPage, currentPage, direction || (currentPage > fromPage ? 'next' : 'prev'));
+                        startCurlTurn(fromPage, currentPage, direction || (currentPage > fromPage ? 'next' : 'prev'), !!shouldReportAfter);
                     } else {
                         setStageImmediate(currentPage);
                     }
                 } else {
-                    // Smooth Apple Books spring slide
-                    cancelActiveAnimation();
-                    stage.style.transition = 'transform 0.32s cubic-bezier(0.22, 0.84, 0.32, 1.0)';
-                    stage.style.transform = 'translate3d(' + x + 'px, 0, 0)';
+                    // Silky 120fps GPU rAF slide (zero DOM/IPC work until animation completes!)
+                    startSlideTurn(currentStageX, currentPage, 290, !!shouldReportAfter);
                 }
             }
 
@@ -760,8 +874,7 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 if (currentPage < totalPages - 1) {
                     const prev = currentPage;
                     currentPage += 1;
-                    applyPageOffset(true, 'next', prev);
-                    reportState();
+                    applyPageOffset(true, 'next', prev, true);
                 } else {
                     post('chapterEdge', { direction: 'next' });
                 }
@@ -779,23 +892,49 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                 if (currentPage > 0) {
                     const prev = currentPage;
                     currentPage -= 1;
-                    applyPageOffset(true, 'prev', prev);
-                    reportState();
+                    applyPageOffset(true, 'prev', prev, true);
                 } else {
                     post('chapterEdge', { direction: 'prev' });
                 }
             }
 
-            // Touch swipe & tap-zone gesture handling (distinct physics for Slide, Curl, and Fade)
+            // Touch swipe & tap-zone gesture handling (distinct 120fps physics for Slide, Card, Curl, and Fade)
             function setupInteractiveDrag(dir) {
                 dragMode = turnStyle;
                 dragDir = dir;
                 const canTurn = (dir === 'next' && currentPage < totalPages - 1) || (dir === 'prev' && currentPage > 0);
                 dragTargetPage = dir === 'next' ? Math.min(totalPages - 1, currentPage + 1) : Math.max(0, currentPage - 1);
 
-                if (dragMode === 'curl' && canTurn) {
+                if (dragMode === 'card' && canTurn) {
                     cancelActiveAnimation();
                     ensureCloneSynced();
+                    turnPageClip.className = 'card-active';
+                    turnPageClip.style.clipPath = 'none';
+                    turnPageClip.style.webkitClipPath = 'none';
+                    turnPageClip.style.opacity = '1';
+                    curlCrease.style.display = 'none';
+                    curlBackFlap.style.display = 'none';
+                    curlCastShadow.style.display = 'none';
+                    cardDimScrim.style.display = 'block';
+
+                    if (dir === 'next') {
+                        setStageImmediate(dragTargetPage);
+                        turnCloneStage.style.transform = 'translate3d(' + (-currentPage * pageWidth) + 'px, 0, 0)';
+                        turnOverlay.style.display = 'block';
+                        void turnCloneContent.offsetWidth;
+                        renderCardFrame(0);
+                    } else {
+                        setStageImmediate(currentPage);
+                        turnCloneStage.style.transform = 'translate3d(' + (-dragTargetPage * pageWidth) + 'px, 0, 0)';
+                        turnOverlay.style.display = 'block';
+                        void turnCloneContent.offsetWidth;
+                        renderCardFrame(-pageWidth);
+                    }
+                } else if (dragMode === 'curl' && canTurn) {
+                    cancelActiveAnimation();
+                    ensureCloneSynced();
+                    turnPageClip.className = '';
+                    turnPageClip.style.transform = 'translate3d(0px, 0, 0)';
                     if (dir === 'next') {
                         setStageImmediate(dragTargetPage);
                         turnCloneStage.style.transform = 'translate3d(' + (-currentPage * pageWidth) + 'px, 0, 0)';
@@ -810,6 +949,8 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     ensureCloneSynced();
                     setStageImmediate(dragTargetPage);
                     turnCloneStage.style.transform = 'translate3d(' + (-currentPage * pageWidth) + 'px, 0, 0)';
+                    turnPageClip.className = '';
+                    turnPageClip.style.transform = 'translate3d(0px, 0, 0)';
                     curlCrease.style.display = 'none';
                     curlBackFlap.style.display = 'none';
                     curlCastShadow.style.display = 'none';
@@ -862,7 +1003,17 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
 
                 const canTurn = (dragDir === 'next' && currentPage < totalPages - 1) || (dragDir === 'prev' && currentPage > 0);
 
-                if (dragMode === 'curl' && canTurn) {
+                if (dragMode === 'card' && canTurn) {
+                    if (dragDir === 'next') {
+                        const cardX = Math.max(-pageWidth, Math.min(0, dx));
+                        dragProgress = -cardX / Math.max(1, pageWidth);
+                        renderCardFrame(cardX);
+                    } else {
+                        const cardX = Math.max(-pageWidth, Math.min(0, -pageWidth + dx));
+                        dragProgress = (pageWidth + cardX) / Math.max(1, pageWidth);
+                        renderCardFrame(cardX);
+                    }
+                } else if (dragMode === 'curl' && canTurn) {
                     if (dragDir === 'next') {
                         const foldX = Math.max(0, Math.min(pageWidth, pageWidth + dx));
                         dragProgress = (pageWidth - foldX) / Math.max(1, pageWidth);
@@ -877,7 +1028,6 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     dragProgress = p;
                     turnPageClip.style.opacity = (1 - p).toFixed(3);
                 } else if (dragMode === 'fade' && !canTurn) {
-                    // Subtle calm resistance fade at chapter edge (no horizontal sliding!)
                     const p = Math.min(0.18, Math.abs(dx) / Math.max(1, pageWidth * 2.2));
                     stage.style.transition = 'none';
                     stage.style.opacity = (1 - p).toFixed(3);
@@ -885,8 +1035,9 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     // Classic Slide mode (or chapter-edge elastic pull)
                     const base = -currentPage * pageWidth;
                     const damped = !canTurn ? dx * 0.28 : dx;
+                    currentStageX = base + damped;
                     stage.style.transition = 'none';
-                    stage.style.transform = 'translate3d(' + (base + damped) + 'px, 0, 0)';
+                    stage.style.transform = 'translate3d(' + currentStageX.toFixed(2) + 'px, 0, 0)';
                 }
             }, { passive: true });
 
@@ -907,6 +1058,33 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                     dragMode = null;
                     dragDir = null;
 
+                    if (mode === 'card') {
+                        const canTurn = (dir === 'next' && currentPage < totalPages - 1) || (dir === 'prev' && currentPage > 0);
+                        if (canTurn && ((dir === 'next' && wantNext) || (dir === 'prev' && wantPrev))) {
+                            const startX = dir === 'next' ? -pageWidth * curProg : -pageWidth * (1 - curProg);
+                            const endX = dir === 'next' ? -pageWidth : 0;
+                            currentPage = targetPage;
+                            const dur = Math.max(130, Math.round(280 * (1 - curProg)));
+                            animateValue(startX, endX, dur, renderCardFrame, () => {
+                                setStageImmediate(currentPage);
+                                hideOverlay();
+                                reportState();
+                            });
+                        } else if (canTurn) {
+                            const startX = dir === 'next' ? -pageWidth * curProg : -pageWidth * (1 - curProg);
+                            const restX = dir === 'next' ? 0 : -pageWidth;
+                            animateValue(startX, restX, 220, renderCardFrame, () => {
+                                setStageImmediate(currentPage);
+                                hideOverlay();
+                            });
+                        } else {
+                            startSlideTurn(currentStageX, currentPage, 220, false);
+                            if (wantNext) post('chapterEdge', { direction: 'next' });
+                            else if (wantPrev) post('chapterEdge', { direction: 'prev' });
+                        }
+                        return;
+                    }
+
                     if (mode === 'curl') {
                         const canTurn = (dir === 'next' && currentPage < totalPages - 1) || (dir === 'prev' && currentPage > 0);
                         if (canTurn && ((dir === 'next' && wantNext) || (dir === 'prev' && wantPrev))) {
@@ -917,10 +1095,9 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                             animateValue(startFold, endFold, dur, renderCurlFrame, () => {
                                 setStageImmediate(currentPage);
                                 hideOverlay();
+                                reportState();
                             });
-                            reportState();
                         } else if (canTurn) {
-                            // Spring curled page smoothly back flat
                             const startFold = dir === 'next' ? Math.max(0, pageWidth * (1 - curProg)) : Math.min(pageWidth, pageWidth * curProg);
                             const restFold = dir === 'next' ? pageWidth : 0;
                             animateValue(startFold, restFold, 240, renderCurlFrame, () => {
@@ -946,8 +1123,8 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                             }, () => {
                                 setStageImmediate(currentPage);
                                 hideOverlay();
+                                reportState();
                             });
-                            reportState();
                         } else if (canTurn) {
                             const startOp = Math.max(0, 1 - curProg);
                             animateValue(startOp, 1, 200, (op) => {
@@ -965,29 +1142,27 @@ final class ReaderSchemeHandler: NSObject, WKURLSchemeHandler {
                         return;
                     }
 
-                    // Slide mode release
+                    // Slide mode release — silky 120fps rAF completion from exact finger position, deferred reportState
                     if (wantNext) {
                         if (currentPage < totalPages - 1) {
-                            const prev = currentPage;
                             currentPage += 1;
-                            applyPageOffset(true, 'next', prev);
-                            reportState();
+                            const remain = Math.min(1, Math.max(0.25, 1 - Math.abs(touchDeltaX) / Math.max(1, pageWidth)));
+                            startSlideTurn(currentStageX, currentPage, Math.round(270 * remain), true);
                         } else {
-                            applyPageOffset(true, 'next', currentPage);
+                            startSlideTurn(currentStageX, currentPage, 220, false);
                             post('chapterEdge', { direction: 'next' });
                         }
                     } else if (wantPrev) {
                         if (currentPage > 0) {
-                            const prev = currentPage;
                             currentPage -= 1;
-                            applyPageOffset(true, 'prev', prev);
-                            reportState();
+                            const remain = Math.min(1, Math.max(0.25, 1 - Math.abs(touchDeltaX) / Math.max(1, pageWidth)));
+                            startSlideTurn(currentStageX, currentPage, Math.round(270 * remain), true);
                         } else {
-                            applyPageOffset(true, 'prev', currentPage);
+                            startSlideTurn(currentStageX, currentPage, 220, false);
                             post('chapterEdge', { direction: 'prev' });
                         }
                     } else {
-                        applyPageOffset(true, null, currentPage);
+                        startSlideTurn(currentStageX, currentPage, 210, false);
                     }
                     return;
                 }

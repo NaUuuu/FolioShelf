@@ -21,6 +21,10 @@ final class DownloadHistoryStore: ObservableObject {
     private let coversDirectory: URL
     private let metadataURL: URL
 
+    /// Injected by AppState so quota eviction uses the smart cleanup algorithm
+    /// (evicting least-likely-to-read books first instead of oldest download time).
+    var evictionPriorityProvider: (([DownloadRecord]) -> [UUID])?
+
     init() {
         let savedMax = UserDefaults.standard.integer(forKey: Self.maxCountKey)
         self.maxHistoryCount = savedMax > 0 ? max(1, min(500, savedMax)) : 50
@@ -143,7 +147,7 @@ final class DownloadHistoryStore: ObservableObject {
         )
 
         records.insert(record, at: 0)
-        enforceLimit()
+        enforceLimit(protecting: record.id)
         persist()
         return record
     }
@@ -268,7 +272,7 @@ final class DownloadHistoryStore: ObservableObject {
             remoteLastModified: old.remoteLastModified
         )
         records.insert(updated, at: 0)
-        enforceLimit()
+        enforceLimit(protecting: updated.id)
         persist()
     }
 
@@ -304,13 +308,34 @@ final class DownloadHistoryStore: ObservableObject {
         persist()
     }
 
-    private func enforceLimit() {
+    private func enforceLimit(protecting protectedId: UUID? = nil) {
         guard records.count > maxHistoryCount else { return }
-        let overflow = records.suffix(from: maxHistoryCount)
-        for rec in overflow {
+        let overflowCount = records.count - maxHistoryCount
+        guard overflowCount > 0 else { return }
+
+        var idsToEvict = Set<UUID>()
+        if let rankedIds = evictionPriorityProvider?(records), !rankedIds.isEmpty {
+            for candidateId in rankedIds {
+                if candidateId == protectedId { continue }
+                idsToEvict.insert(candidateId)
+                if idsToEvict.count >= overflowCount { break }
+            }
+        }
+
+        // Fallback if provider wasn't attached yet (e.g. during early init before AppState wires it)
+        if idsToEvict.count < overflowCount {
+            for rec in records.reversed() {
+                if rec.id == protectedId || idsToEvict.contains(rec.id) { continue }
+                idsToEvict.insert(rec.id)
+                if idsToEvict.count >= overflowCount { break }
+            }
+        }
+
+        let toRemove = records.filter { idsToEvict.contains($0.id) }
+        for rec in toRemove {
             removeFiles(for: rec)
         }
-        records = Array(records.prefix(maxHistoryCount))
+        records.removeAll { idsToEvict.contains($0.id) }
         persist()
     }
 

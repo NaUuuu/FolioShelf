@@ -370,6 +370,7 @@ enum ReaderTheme: String, CaseIterable, Codable, Identifiable {
 
 enum PageTurnStyle: String, CaseIterable, Codable, Identifiable {
     case slide = "slide"
+    case card = "card"
     case curl = "curl"
     case fade = "fade"
     case scroll = "scroll"
@@ -378,16 +379,18 @@ enum PageTurnStyle: String, CaseIterable, Codable, Identifiable {
 
     var title: String {
         switch self {
-        case .slide: return "平滑滑动"
-        case .curl: return "拟真翻页"
-        case .fade: return "淡入淡出"
-        case .scroll: return "上下滚动"
+        case .slide: return "滑动"
+        case .card: return "卡片"
+        case .curl: return "拟真"
+        case .fade: return "淡入"
+        case .scroll: return "滚动"
         }
     }
 
     var systemImage: String {
         switch self {
         case .slide: return "rectangle.portrait.and.arrow.right"
+        case .card: return "rectangle.stack.fill"
         case .curl: return "book.pages"
         case .fade: return "sparkles.rectangle.stack"
         case .scroll: return "arrow.up.and.down.text.horizontal"

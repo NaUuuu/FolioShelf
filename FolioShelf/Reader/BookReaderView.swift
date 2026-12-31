@@ -35,7 +35,9 @@ private enum ReaderSearchHistory {
 
     @discardableResult
     static func add(_ query: String, to current: [String]) -> [String] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.contains("\u{2006}") else { return current }
+        let trimmed = query.replacingOccurrences(of: "\u{2006}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return current }
         var next = current.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
         next.insert(trimmed, at: 0)
@@ -2018,12 +2020,12 @@ private struct ReaderAppearanceSheet: View {
                     .padding(14)
                     .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(sectionBackground))
 
-                    // 3. Page-Turn Animation Style
+                    // 3. Page-Turn Animation Style (5 Modes: Slide / Card / Curl / Fade / Scroll)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("翻页动效")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             ForEach(PageTurnStyle.allCases) { style in
                                 let selected = settings.pageTurnStyle == style
                                 Button {
@@ -2036,7 +2038,7 @@ private struct ReaderAppearanceSheet: View {
                                         Image(systemName: style.systemImage)
                                             .font(.caption)
                                         Text(style.title)
-                                            .font(.caption2.weight(.semibold))
+                                            .font(.system(size: 11, weight: .semibold))
                                             .lineLimit(1)
                                     }
                                     .foregroundStyle(selected ? .white : .primary)

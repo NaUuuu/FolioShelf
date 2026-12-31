@@ -623,8 +623,15 @@ final class ReaderHostViewController: UIViewController, UIPageViewControllerData
 
         ignoreNextPageChangeForCurlSync = true
         controller.currentPage = vc.pageIndex
-        webView.evaluateJavaScript("window.FolioReader && window.FolioReader.commitPageFromNative(\(vc.pageIndex));")
-        enqueueSnapshots(priorityPages: [vc.pageIndex, vc.pageIndex + 1, vc.pageIndex - 1], chapter: vc.chapterIndex)
+        let targetPage = vc.pageIndex
+        let targetCh = vc.chapterIndex
+        Task { [weak self] in
+            // Short settle yield ensures UIKit finishes final curl cleanup before background pre-rendering
+            try? await Task.sleep(nanoseconds: 55_000_000)
+            guard let self, self.isCurlModeActive else { return }
+            _ = try? await self.webView.evaluateJavaScript("window.FolioReader && window.FolioReader.commitPageFromNative(\(targetPage));")
+            self.enqueueSnapshots(priorityPages: [targetPage, targetPage + 1, targetPage - 1], chapter: targetCh)
+        }
     }
 
     // MARK: - UIPageViewControllerDataSource & Delegate (Native 3D Paper Curl!)

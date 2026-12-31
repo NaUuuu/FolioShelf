@@ -106,6 +106,10 @@ struct SearchView: View {
             }
             .onChange(of: query) { _, newValue in
                 debounceTask?.cancel()
+                // Ignore uncommitted iOS Pinyin IME composition strings (marked with U+2006 six-per-em space)
+                if newValue.contains("\u{2006}") {
+                    return
+                }
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     if activeAdvancedPayload == nil {
@@ -117,9 +121,10 @@ struct SearchView: View {
                 }
                 activeAdvancedPayload = nil
                 debounceTask = Task {
-                    try? await Task.sleep(nanoseconds: 380_000_000)
+                    try? await Task.sleep(nanoseconds: 420_000_000)
                     guard !Task.isCancelled else { return }
-                    await executeSearch(page: 1, forceRefresh: false)
+                    // Never pollute Recent Searches during live typing; only save on explicit submit or opening a result!
+                    await executeSearch(page: 1, forceRefresh: false, recordToHistory: false)
                 }
             }
             .onChange(of: selectedSort) { _, _ in
@@ -167,10 +172,11 @@ struct SearchView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .onSubmit {
-                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        saveRecentQuery(trimmed)
-                        Task { await executeSearch(page: 1, forceRefresh: false) }
+                    let cleaned = sanitizeQuery(query)
+                    if !cleaned.isEmpty {
+                        query = cleaned
+                        saveRecentQuery(cleaned)
+                        Task { await executeSearch(page: 1, forceRefresh: false, recordToHistory: true) }
                     }
                 }
             if !query.isEmpty {
@@ -208,23 +214,42 @@ struct SearchView: View {
 
                     FlowLayout(spacing: 8) {
                         ForEach(recentQueries, id: \.self) { term in
-                            Button {
-                                FolioHaptics.light()
-                                query = term
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "clock.arrow.circlepath")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Text(term)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.primary)
+                            HStack(spacing: 4) {
+                                Button {
+                                    FolioHaptics.light()
+                                    query = term
+                                    saveRecentQuery(term)
+                                    Task { await executeSearch(page: 1, forceRefresh: false, recordToHistory: true) }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Text(term)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                    }
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .liquidGlassCapsule()
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    FolioHaptics.light()
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        deleteRecentQuery(term)
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.tertiary)
+                                        .padding(3)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("删除搜索记录 \(term)")
                             }
-                            .buttonStyle(.plain)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 8)
+                            .padding(.vertical, 6.5)
+                            .liquidGlassCapsule()
                             .copyableText(term, label: "搜索词")
                         }
                     }
@@ -337,6 +362,9 @@ struct SearchView: View {
                                 CompactBookCard(book: book)
                             }
                             .buttonStyle(.plain)
+                            .simultaneousGesture(TapGesture().onEnded {
+                                commitCurrentQueryToHistoryIfValid()
+                            })
                             .onAppear { loadMoreIfNeeded(book) }
                         }
                     }
@@ -348,6 +376,9 @@ struct SearchView: View {
                                 BookListRow(book: book)
                             }
                             .buttonStyle(.plain)
+                            .simultaneousGesture(TapGesture().onEnded {
+                                commitCurrentQueryToHistoryIfValid()
+                            })
                             .onAppear { loadMoreIfNeeded(book) }
                         }
                     }
@@ -362,7 +393,7 @@ struct SearchView: View {
         }
     }
 
-    private func executeSearch(page: Int, forceRefresh: Bool) async {
+    private func executeSearch(page: Int, forceRefresh: Bool, recordToHistory: Bool = false) async {
         if page == 1 {
             isSearching = true
             errorMessage = nil
@@ -382,9 +413,11 @@ struct SearchView: View {
                 adv.perPage = 30
                 resp = try await appState.api.advancedSearch(adv)
             } else {
-                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = sanitizeQuery(query)
                 guard !trimmed.isEmpty else { return }
-                if page == 1 { saveRecentQuery(trimmed) }
+                if page == 1 && recordToHistory {
+                    saveRecentQuery(trimmed)
+                }
                 resp = try await appState.api.fetchBooks(
                     page: page,
                     perPage: 30,
@@ -418,14 +451,34 @@ struct SearchView: View {
         Task { await executeSearch(page: currentPage + 1, forceRefresh: false) }
     }
 
+    private func sanitizeQuery(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\u{2006}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func commitCurrentQueryToHistoryIfValid() {
+        guard !query.contains("\u{2006}") else { return }
+        let cleaned = sanitizeQuery(query)
+        guard !cleaned.isEmpty else { return }
+        saveRecentQuery(cleaned)
+    }
+
     private func loadRecentQueries() {
-        recentQueries = UserDefaults.standard.stringArray(forKey: Self.recentKey) ?? []
+        let raw = UserDefaults.standard.stringArray(forKey: Self.recentKey) ?? []
+        recentQueries = raw.filter { !$0.contains("\u{2006}") && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     private func saveRecentQuery(_ term: String) {
-        var list = recentQueries.filter { $0.lowercased() != term.lowercased() }
-        list.insert(term, at: 0)
+        let cleaned = sanitizeQuery(term)
+        guard !cleaned.isEmpty else { return }
+        var list = recentQueries.filter { $0.lowercased() != cleaned.lowercased() }
+        list.insert(cleaned, at: 0)
         recentQueries = Array(list.prefix(12))
+        UserDefaults.standard.set(recentQueries, forKey: Self.recentKey)
+    }
+
+    private func deleteRecentQuery(_ term: String) {
+        recentQueries.removeAll { $0 == term }
         UserDefaults.standard.set(recentQueries, forKey: Self.recentKey)
     }
 }
