@@ -27,6 +27,7 @@ struct FolioShelfApp: App {
                 .environmentObject(appState.routeManager)
                 .environmentObject(appState.downloadStore)
                 .environmentObject(appState.analyticsStore)
+                .environmentObject(appState.backupManager)
                 .onOpenURL { url in
                     appState.handleExternalOpenURL(url)
                 }
@@ -88,6 +89,7 @@ struct RootContainerView: View {
                     .environmentObject(appState.routeManager)
                     .environmentObject(appState.downloadStore)
                     .environmentObject(appState.analyticsStore)
+                    .environmentObject(appState.backupManager)
             case .importBook:
                 ImportBookSheet(preselectedBook: appState.importTargetBook)
                     .environmentObject(appState)
@@ -107,7 +109,10 @@ struct RootContainerView: View {
                 appState.presentPendingImportIfReady()
                 Task {
                     _ = await appState.syncBookshelfUpdatesIfNeeded(force: false)
+                    _ = await appState.runAutomaticStorageMaintenance(force: false)
                 }
+            } else if phase == .background || phase == .inactive {
+                appState.backupManager.scheduleAutoBackup(appState: appState, delaySeconds: 0)
             }
         }
         .onChange(of: appState.isAuthenticated) { _, authed in

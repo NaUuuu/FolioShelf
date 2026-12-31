@@ -42,6 +42,7 @@ final class AppState: ObservableObject {
     let recommendationEngine: RecommendationEngine
     let downloadStore: DownloadHistoryStore
     let analyticsStore: ReadingAnalyticsStore
+    let backupManager: BackupSyncManager
 
     init() {
         let loaded = ServerConfig.load()
@@ -59,6 +60,7 @@ final class AppState: ObservableObject {
         self.recommendationEngine = RecommendationEngine(api: client)
         self.downloadStore = DownloadHistoryStore()
         self.analyticsStore = ReadingAnalyticsStore()
+        self.backupManager = BackupSyncManager()
 
         rm.onRouteChanged = { [weak self] _ in
             guard let self else { return }
@@ -72,6 +74,16 @@ final class AppState: ObservableObject {
                 guard let self, self.isAuthenticated else { return }
                 try? await self.api.setBookReadStatus(bookId: bookId, status: newStatus)
             }
+        }
+
+        self.analyticsStore.onDataMutated = { [weak self] in
+            guard let self else { return }
+            self.backupManager.scheduleAutoBackup(appState: self, delaySeconds: 3.0)
+        }
+
+        self.downloadStore.onDataMutated = { [weak self] in
+            guard let self else { return }
+            self.backupManager.scheduleAutoBackup(appState: self, delaySeconds: 2.5)
         }
 
         self.downloadStore.evictionPriorityProvider = { [weak self] records in
@@ -98,6 +110,10 @@ final class AppState: ObservableObject {
             analyticsStore.evaluatePassiveStatusTransitions()
             scanDocumentsInbox()
             presentPendingImportIfReady()
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.runAutomaticStorageMaintenance(force: false)
+            }
         }
 
         guard config.hasAnyServerURL else {
@@ -156,6 +172,7 @@ final class AppState: ObservableObject {
             isAuthenticated = true
             authErrorMessage = nil
             libraryRefreshToken = UUID()
+            backupManager.scheduleAutoBackup(appState: self, delaySeconds: 1.0)
             presentPendingImportIfReady()
             return nil
         } catch {
@@ -185,6 +202,18 @@ final class AppState: ObservableObject {
         }
         readStatusOverrides[bookId] = status
         try await api.setBookReadStatus(bookId: bookId, status: status)
+    }
+
+    @discardableResult
+    func runAutomaticStorageMaintenance(force: Bool = false, wipeAllCaches: Bool = false) async -> Int64 {
+        let activeEntries = downloadStore.records.map { rec in
+            (bookId: rec.bookId, format: rec.format, fileURL: downloadStore.localFileURL(for: rec))
+        }
+        return await StorageMaintenanceManager.performMaintenance(
+            activeShelfEntries: activeEntries,
+            force: force,
+            wipeAllCaches: wipeAllCaches
+        )
     }
 
     func openReader(for record: DownloadRecord) {

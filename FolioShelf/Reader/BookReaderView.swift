@@ -290,6 +290,7 @@ struct BookReaderView: View {
                 },
                 onCommitSave: {
                     settings.save()
+                    appState.backupManager.scheduleAutoBackup(appState: appState, delaySeconds: 2.0)
                 }
             )
             .presentationDetents([.height(350), .medium, .large], selection: $appearanceDetent)
@@ -1674,6 +1675,7 @@ struct BookReaderView: View {
 
     private func commitAndDismiss() {
         flushSessionHeartbeat(commitSession: true)
+        appState.backupManager.scheduleAutoBackup(appState: appState, delaySeconds: 0.4)
         dismiss()
     }
 

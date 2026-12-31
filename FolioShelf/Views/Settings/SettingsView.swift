@@ -1,9 +1,11 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var routeManager: NetworkRouteManager
     @EnvironmentObject private var downloadStore: DownloadHistoryStore
+    @EnvironmentObject private var backupManager: BackupSyncManager
     @Environment(\.dismiss) private var dismiss
 
     @State private var lanURL: String = ""
@@ -15,7 +17,24 @@ struct SettingsView: View {
     @State private var isSaving: Bool = false
     @State private var statusBanner: String?
     @State private var statusIsError: Bool = false
-    @State private var showCacheCleared: Bool = false
+    @State private var tempCacheBytes: Int64 = 0
+    @State private var cacheCleanedText: String? = nil
+
+    // iCloud Auto-Backup & Restore UI state
+    @State private var showFileImporter: Bool = false
+    @State private var filePickerMode: BackupPickerMode = .bindFolder
+    @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
+    @State private var pendingRestoreFolder: URL? = nil
+    @State private var showRestoreConfirm: Bool = false
+    @State private var backupNotice: String? = nil
+    @State private var backupNoticeIsError: Bool = false
+    @State private var exportBackupURL: URL? = nil
+    @State private var showExportSheet: Bool = false
+
+    private enum BackupPickerMode {
+        case bindFolder
+        case restoreBackup
+    }
 
     @AppStorage("folioshelf.discover.count.v2") private var discoverCount: Int = 4
     @AppStorage("folioshelf.category.randomPickCount") private var categoryRandomPickCount: Int = 5
@@ -79,6 +98,108 @@ struct SettingsView: View {
                             }
                         }
                     }
+                }
+
+                // MARK: - iCloud Auto-Backup & New-Device Restore
+                Section {
+                    if let folderName = backupManager.boundFolderName, backupManager.hasBoundFolder {
+                        HStack {
+                            Label("iCloud 备份目录", systemImage: "icloud.fill")
+                                .foregroundStyle(.blue)
+                            Spacer()
+                            Text(folderName)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        HStack {
+                            Text("最近自动备份")
+                            Spacer()
+                            if backupManager.isBackingUp {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                let sizeSuffix = backupManager.formattedLastBackupSize.isEmpty ? "" : " · \(backupManager.formattedLastBackupSize)"
+                                Text("\(backupManager.formattedLastBackupTime)\(sizeSuffix)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Toggle("自动同步备份至 iCloud", isOn: $backupManager.isAutoBackupEnabled)
+                            .tint(FolioTheme.accent)
+
+                        Button {
+                            FolioHaptics.light()
+                            Task { await triggerManualBackup() }
+                        } label: {
+                            Label("立即备份到 iCloud", systemImage: "icloud.and.arrow.up")
+                        }
+                        .disabled(backupManager.isBackingUp)
+
+                        Button {
+                            FolioHaptics.light()
+                            filePickerMode = .bindFolder
+                            showFileImporter = true
+                        } label: {
+                            Label("更换 iCloud 备份文件夹", systemImage: "folder.badge.gearshape")
+                        }
+                    } else {
+                        Button {
+                            FolioHaptics.light()
+                            filePickerMode = .bindFolder
+                            showFileImporter = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "icloud.and.arrow.up.fill")
+                                    .foregroundStyle(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("绑定 iCloud 云盘文件夹开启自动备份")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("自动保存账号密码、服务器地址、全部阅读进度/书签/划线、自定义字体与书架清单")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    if let restoreProgress = backupManager.shelfRestoreProgressText {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(restoreProgress)
+                                .font(.caption)
+                                .foregroundStyle(FolioTheme.accent)
+                                .lineLimit(2)
+                        }
+                    }
+
+                    Button {
+                        FolioHaptics.light()
+                        filePickerMode = .restoreBackup
+                        showFileImporter = true
+                    } label: {
+                        Label("从 iCloud 备份恢复全部数据", systemImage: "icloud.and.arrow.down")
+                    }
+
+                    Button {
+                        FolioHaptics.light()
+                        exportBackupNow()
+                    } label: {
+                        Label("导出独立备份文件 (.json)", systemImage: "square.and.arrow.up")
+                    }
+
+                    if let notice = backupNotice ?? backupManager.lastErrorMessage {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(backupNoticeIsError ? .red : .green)
+                    }
+                } header: {
+                    Text("iCloud 自动备份与换机恢复")
+                } footer: {
+                    Text("仅备份轻量核心数据与配置（不含大体积电子书原件，约数 KB~数 MB），换新机或重装侧载 App 时在欢迎页即可一键恢复开箱即用。")
                 }
 
                 Section("服务器与账号配置") {
@@ -153,7 +274,7 @@ struct SettingsView: View {
                     )
                 }
 
-                Section("书架与缓存") {
+                Section {
                     Stepper(
                         "书架最多保存 \(downloadStore.maxHistoryCount) 本书",
                         value: $downloadStore.maxHistoryCount,
@@ -168,14 +289,25 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Button {
-                        appState.api.clearCoverCache()
-                        appState.api.clearResponseCache()
-                        FolioHaptics.success()
-                        showCacheCleared = true
-                    } label: {
-                        Label(showCacheCleared ? "封面与页面缓存已清理" : "清理封面与页面缓存", systemImage: "photo.on.rectangle.angled")
+                    HStack {
+                        Text("临时缓存（封面与解压）")
+                        Spacer()
+                        Text(StorageMaintenanceManager.formattedBytes(tempCacheBytes))
+                            .foregroundStyle(.secondary)
                     }
+
+                    Button {
+                        Task { await cleanAllTemporaryCaches() }
+                    } label: {
+                        Label(
+                            cacheCleanedText ?? "立即清理全部临时缓存",
+                            systemImage: "sparkles"
+                        )
+                    }
+                } header: {
+                    Text("书架与存储瘦身")
+                } footer: {
+                    Text("本地书架电子书已自动排除系统 iCloud 备份；过期封面、已删书籍与旧版 EPUB 解压缓存会在后台定期自动回收释放。")
                 }
 
                 Section("关于") {
@@ -221,14 +353,148 @@ struct SettingsView: View {
                         .fontWeight(.semibold)
                 }
             }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: filePickerMode == .bindFolder ? [.folder] : [.folder, .json],
+                allowsMultipleSelection: false
+            ) { result in
+                let mode = filePickerMode
+                guard case .success(let urls) = result, let picked = urls.first else { return }
+                if mode == .bindFolder {
+                    Task { await bindFolder(picked) }
+                } else {
+                    Task { await inspectRestore(picked) }
+                }
+            }
+            .sheet(isPresented: $showExportSheet) {
+                if let url = exportBackupURL {
+                    ShareSheet(activityItems: [url])
+                        .presentationDetents([.medium, .large])
+                }
+            }
+            .alert("确认覆盖恢复全部数据？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
+                Button("取消", role: .cancel) {
+                    pendingRestorePayload = nil
+                    pendingRestoreFolder = nil
+                }
+                Button("确认恢复") {
+                    Task { await executeRestore(payload: payload, folder: pendingRestoreFolder) }
+                }
+            } message: { payload in
+                let df = DateFormatter()
+                let _ = { df.dateFormat = "yyyy-MM-dd HH:mm" }()
+                Text("备份时间：\(df.string(from: payload.createdAt))\n包含：\(payload.readingStats.count) 本阅读档案 · \(payload.totalBookmarksCount) 书签 · \(payload.totalHighlightsCount) 划线 · \(payload.shelfRoster.count) 本书架书籍\n\n将恢复服务器账号配置、全部阅读数据、偏好设置并在后台补全缺失的书架书籍。")
+            }
+            .onChange(of: discoverCount) { _, _ in
+                backupManager.scheduleAutoBackup(appState: appState)
+            }
+            .onChange(of: categoryRandomPickCount) { _, _ in
+                backupManager.scheduleAutoBackup(appState: appState)
+            }
             .onAppear {
                 lanURL = appState.config.lanURLString
                 wanURL = appState.config.wanURLString
                 username = appState.config.username
                 password = ServerConfig.loadPassword()
                 preference = appState.config.routePreference
+                refreshTempCacheSize()
             }
         }
+    }
+
+    private func refreshTempCacheSize() {
+        Task.detached(priority: .utility) {
+            let bytes = StorageMaintenanceManager.calculateTemporaryCachesBytes()
+            await MainActor.run {
+                tempCacheBytes = bytes
+            }
+        }
+    }
+
+    private func cleanAllTemporaryCaches() async {
+        appState.api.clearCoverCache()
+        appState.api.clearResponseCache()
+        let reclaimed = await appState.runAutomaticStorageMaintenance(force: true, wipeAllCaches: true)
+        FolioHaptics.success()
+        cacheCleanedText = reclaimed > 0
+            ? "已释放 \(StorageMaintenanceManager.formattedBytes(reclaimed)) 临时缓存"
+            : "临时缓存已清理干净"
+        refreshTempCacheSize()
+    }
+
+    private func bindFolder(_ folderURL: URL) async {
+        backupNotice = nil
+        do {
+            try await backupManager.bindBackupFolder(folderURL, appState: appState)
+            FolioHaptics.success()
+            backupNoticeIsError = false
+            backupNotice = "已绑定并完成首次 iCloud 备份（\(backupManager.formattedLastBackupSize)）"
+        } catch {
+            FolioHaptics.error()
+            backupNoticeIsError = true
+            backupNotice = "绑定失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func triggerManualBackup() async {
+        backupNotice = nil
+        do {
+            try await backupManager.performBackupNow(appState: appState)
+            FolioHaptics.success()
+            backupNoticeIsError = false
+            backupNotice = "已同步最新备份到 iCloud（\(backupManager.formattedLastBackupSize)）"
+        } catch {
+            FolioHaptics.error()
+            backupNoticeIsError = true
+            backupNotice = "备份失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func exportBackupNow() {
+        do {
+            exportBackupURL = try backupManager.exportStandaloneBackupFile(appState: appState)
+            showExportSheet = true
+        } catch {
+            FolioHaptics.error()
+            backupNoticeIsError = true
+            backupNotice = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func inspectRestore(_ pickedURL: URL) async {
+        backupNotice = nil
+        do {
+            let (payload, folder) = try await backupManager.inspectBackup(at: pickedURL)
+            pendingRestorePayload = payload
+            pendingRestoreFolder = folder
+            showRestoreConfirm = true
+        } catch {
+            FolioHaptics.error()
+            backupNoticeIsError = true
+            backupNotice = error.localizedDescription
+        }
+    }
+
+    private func executeRestore(payload: FolioShelfBackupPayload, folder: URL?) async {
+        let summary = await backupManager.restore(
+            payload: payload,
+            sourceFolder: folder,
+            appState: appState,
+            autoDownloadShelfBooks: true
+        )
+        pendingRestorePayload = nil
+        pendingRestoreFolder = nil
+
+        lanURL = appState.config.lanURLString
+        wanURL = appState.config.wanURLString
+        username = appState.config.username
+        password = ServerConfig.loadPassword()
+        preference = appState.config.routePreference
+
+        FolioHaptics.success()
+        backupNoticeIsError = false
+        let shelfNote = summary.shelfBooksQueuedForDownload > 0 ? "，后台正在恢复 \(summary.shelfBooksQueuedForDownload) 本书架书籍" : ""
+        backupNotice = "已恢复 \(summary.readingBooksRestored) 本阅读档案与全部设置\(shelfNote)"
     }
 
     private func saveSettings() async {

@@ -25,6 +25,9 @@ final class DownloadHistoryStore: ObservableObject {
     /// (evicting least-likely-to-read books first instead of oldest download time).
     var evictionPriorityProvider: (([DownloadRecord]) -> [UUID])?
 
+    /// Hooked by AppState to trigger debounced iCloud backup when shelf roster/locks/limits change.
+    var onDataMutated: (() -> Void)?
+
     init() {
         let savedMax = UserDefaults.standard.integer(forKey: Self.maxCountKey)
         self.maxHistoryCount = savedMax > 0 ? max(1, min(500, savedMax)) : 50
@@ -36,6 +39,9 @@ final class DownloadHistoryStore: ObservableObject {
 
         try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
+
+        // Exclude re-downloadable local ebook files from iOS iCloud Device Backup so they don't bloat iCloud storage
+        StorageMaintenanceManager.markExcludedFromBackup(baseDirectory)
 
         load()
         enforceLimit()
@@ -401,6 +407,7 @@ final class DownloadHistoryStore: ObservableObject {
         if let data = try? JSONEncoder().encode(records) {
             try? data.write(to: metadataURL, options: .atomic)
         }
+        onDataMutated?()
     }
 
     private static func sanitizeFileName(_ raw: String, fallbackTitle: String, ext: String) -> String {

@@ -15,6 +15,9 @@ final class ReadingAnalyticsStore: ObservableObject {
     /// Hooked by AppState to sync automatic/manual status transitions back to Calibre-Web-NextGen.
     var onStatusSyncNeeded: ((Int, ReadStatusOption) -> Void)?
 
+    /// Hooked by AppState to trigger debounced automatic iCloud Drive backups on meaningful changes.
+    var onDataMutated: (() -> Void)?
+
     private let storageURL: URL
     private let persistQueue = DispatchQueue(label: "com.nauuuu.folioshelf.analytics.persist", qos: .utility)
     private var pendingPersistTask: Task<Void, Never>?
@@ -970,6 +973,12 @@ final class ReadingAnalyticsStore: ObservableObject {
         statsByBookId = decoded
     }
 
+    /// Replaces the entire reading archive when restoring from an iCloud backup on a new device.
+    func replaceAllStats(_ newStats: [Int: BookReadingStats]) {
+        statsByBookId = newStats
+        persist(immediate: true)
+    }
+
     private func persist(immediate: Bool = true) {
         pendingPersistTask?.cancel()
         pendingPersistTask = nil
@@ -982,6 +991,7 @@ final class ReadingAnalyticsStore: ObservableObject {
                     try? data.write(to: url, options: .atomic)
                 }
             }
+            onDataMutated?()
         } else {
             // Coalesce frequent page-turn saves off the main thread so animations stay locked at 120fps
             pendingPersistTask = Task { [weak self] in
@@ -993,6 +1003,7 @@ final class ReadingAnalyticsStore: ObservableObject {
                         try? data.write(to: url, options: .atomic)
                     }
                 }
+                self.onDataMutated?()
             }
         }
     }

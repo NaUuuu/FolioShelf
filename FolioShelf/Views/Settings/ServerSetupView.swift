@@ -1,7 +1,9 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ServerSetupView: View {
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var backupManager: BackupSyncManager
     @Environment(\.colorScheme) private var colorScheme
 
     var canEnterOfflineDownloads: Bool = false
@@ -15,9 +17,17 @@ struct ServerSetupView: View {
     @State private var isConnecting: Bool = false
     @State private var errorMessage: String?
 
+    // First-launch / New-Device iCloud Restore flow
+    @State private var showRestorePicker: Bool = false
+    @State private var isRestoringBackup: Bool = false
+    @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
+    @State private var pendingRestoreFolder: URL? = nil
+    @State private var showRestoreConfirm: Bool = false
+    @State private var restoreStatusMessage: String? = nil
+
     var body: some View {
         ScrollView {
-            VStack(spacing: 24) {
+            VStack(spacing: 22) {
                 VStack(spacing: 10) {
                     Image(systemName: "books.vertical.fill")
                         .font(.system(size: 52))
@@ -32,8 +42,58 @@ struct ServerSetupView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
-                .padding(.top, 36)
+                .padding(.top, 28)
 
+                // Prominent One-Tap iCloud Restore Card for New Phone / Fresh Install
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "icloud.and.arrow.down.fill")
+                            .font(.title2)
+                            .foregroundStyle(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("换机或重装？从 iCloud 恢复")
+                                .font(.subheadline.weight(.bold))
+                            Text("一键继承账号密码、服务器地址、阅读进度、书签划线、字体设置与书架列表")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if let restoreStatusMessage {
+                        Text(restoreStatusMessage)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    Button {
+                        FolioHaptics.light()
+                        restoreStatusMessage = nil
+                        showRestorePicker = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isRestoringBackup {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "folder.badge.gearshape")
+                            }
+                            Text(isRestoringBackup ? "正在从 iCloud 恢复…" : "选择 iCloud 备份文件夹 / 备份文件")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(.blue)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            Capsule().fill(Color.blue.opacity(0.12))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRestoringBackup || isConnecting)
+                }
+                .liquidGlassCard(cornerRadius: 24, padding: 16)
+                .padding(.horizontal, 20)
+
+                // Manual Server Configuration Card
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("局域网地址（优先）", systemImage: "wifi")
@@ -122,7 +182,7 @@ struct ServerSetupView: View {
                         .liquidGlassCapsule(isSelected: true)
                     }
                     .buttonStyle(.plain)
-                    .disabled(isConnecting)
+                    .disabled(isConnecting || isRestoringBackup)
                     .padding(.top, 6)
                 }
                 .liquidGlassCard(cornerRadius: 26, padding: 20)
@@ -133,7 +193,7 @@ struct ServerSetupView: View {
                         FolioHaptics.light()
                         onEnterOffline()
                     } label: {
-                        Label("离线查看已下载的书籍", systemImage: "arrow.down.circle")
+                        Label("离线进入本地书架", systemImage: "books.vertical.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(FolioTheme.accent)
                             .padding(.horizontal, 18)
@@ -146,12 +206,83 @@ struct ServerSetupView: View {
             .padding(.bottom, 40)
         }
         .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
+        .fileImporter(
+            isPresented: $showRestorePicker,
+            allowedContentTypes: [.folder, .json],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let picked = urls.first {
+                Task { await inspectPickedBackup(picked) }
+            }
+        }
+        .alert("确认从 iCloud 备份恢复？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
+            Button("取消", role: .cancel) {
+                pendingRestorePayload = nil
+                pendingRestoreFolder = nil
+            }
+            Button("立即恢复并登录") {
+                Task { await executeRestore(payload: payload, folder: pendingRestoreFolder) }
+            }
+        } message: { payload in
+            let df = DateFormatter()
+            let _ = { df.dateFormat = "yyyy-MM-dd HH:mm" }()
+            let timeStr = df.string(from: payload.createdAt)
+            Text("备份时间：\(timeStr)\n包含：\(payload.readingStats.count) 本阅读档案 · \(payload.totalBookmarksCount) 书签 · \(payload.totalHighlightsCount) 划线 · \(payload.shelfRoster.count) 本书架书籍\n\n恢复后将自动填入服务器地址与账号密码并登录，同时在后台自动重下书架书籍。")
+        }
         .onAppear {
             lanURL = appState.config.lanURLString
             wanURL = appState.config.wanURLString
             username = appState.config.username
             password = ServerConfig.loadPassword()
             preference = appState.config.routePreference
+        }
+    }
+
+    private func inspectPickedBackup(_ url: URL) async {
+        isRestoringBackup = true
+        restoreStatusMessage = nil
+        defer { isRestoringBackup = false }
+
+        do {
+            let (payload, folder) = try await backupManager.inspectBackup(at: url)
+            pendingRestorePayload = payload
+            pendingRestoreFolder = folder
+            showRestoreConfirm = true
+        } catch {
+            FolioHaptics.error()
+            restoreStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func executeRestore(payload: FolioShelfBackupPayload, folder: URL?) async {
+        isRestoringBackup = true
+        restoreStatusMessage = nil
+        defer {
+            isRestoringBackup = false
+            pendingRestorePayload = nil
+            pendingRestoreFolder = nil
+        }
+
+        let summary = await backupManager.restore(
+            payload: payload,
+            sourceFolder: folder,
+            appState: appState,
+            autoDownloadShelfBooks: true
+        )
+
+        lanURL = appState.config.lanURLString
+        wanURL = appState.config.wanURLString
+        username = appState.config.username
+        password = ServerConfig.loadPassword()
+        preference = appState.config.routePreference
+
+        if summary.connectedToServer {
+            FolioHaptics.success()
+            let extra = summary.shelfBooksQueuedForDownload > 0 ? "，后台恢复 \(summary.shelfBooksQueuedForDownload) 本书架书籍" : ""
+            CopyFeedbackCenter.shared.showNotice("已恢复 \(summary.readingBooksRestored) 本阅读档案与全部设置\(extra)")
+        } else {
+            FolioHaptics.light()
+            restoreStatusMessage = "阅读数据与设置已恢复（\(summary.readingBooksRestored) 本档案），服务器连接失败：\(summary.connectionError ?? "请检查网络后点击下方连接")"
         }
     }
 
