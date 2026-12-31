@@ -46,6 +46,7 @@ class SyncConfig:
     openlist_url: str = "http://localhost:5244"
     username: str = ""
     password: str = ""
+    api_token: str = ""
     remote_root: str = "/123pan/calibre"
     http_proxy: str = ""
     debounce_seconds: int = 8

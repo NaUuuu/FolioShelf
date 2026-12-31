@@ -182,6 +182,7 @@ class CalibreSyncEngine:
                 username=self.config.username,
                 password=self.config.password,
                 http_proxy=self.config.http_proxy,
+                api_token=self.config.api_token,
             )
         return self._client
 
@@ -252,8 +253,8 @@ class CalibreSyncEngine:
             if not self.config.library_path or not Path(self.config.library_path).is_dir():
                 self._emit_status(state="未配置书库路径")
                 continue
-            if not self.config.openlist_url or not self.config.username:
-                self._emit_status(state="未配置 OpenList 账号")
+            if not self.config.openlist_url or (not self.config.username and not self.config.api_token):
+                self._emit_status(state="未配置 OpenList 账号或令牌")
                 continue
 
             now = time.monotonic()

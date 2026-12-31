@@ -167,6 +167,7 @@ class SyncAppGUI:
         self.var_url = tk.StringVar(value=self.config.openlist_url)
         self.var_user = tk.StringVar(value=self.config.username)
         self.var_pass = tk.StringVar(value=self.config.password)
+        self.var_token = tk.StringVar(value=self.config.api_token)
         self.var_remote = tk.StringVar(value=self.config.remote_root)
         self.var_proxy = tk.StringVar(value=self.config.http_proxy)
         self.var_debounce = tk.StringVar(value=str(self.config.debounce_seconds))
@@ -186,20 +187,21 @@ class SyncAppGUI:
         add_row(1, "OpenList 地址:", self.var_url)
         add_row(2, "OpenList 用户名:", self.var_user)
         add_row(3, "OpenList 密码:", self.var_pass, show="*")
-        add_row(4, "远端目标目录:", self.var_remote)
-        add_row(5, "HTTP 代理 (本地留空):", self.var_proxy)
-        add_row(6, "编辑防抖等待 (秒):", self.var_debounce)
-        add_row(7, "定时全量核对 (分钟):", self.var_interval)
-        add_row(8, "并发上传数 (1-4):", self.var_workers)
+        add_row(4, "OpenList 令牌 Token (推荐，填后免登录):", self.var_token)
+        add_row(5, "远端目标目录:", self.var_remote)
+        add_row(6, "HTTP 代理 (本地留空):", self.var_proxy)
+        add_row(7, "编辑防抖等待 (秒):", self.var_debounce)
+        add_row(8, "定时全量核对 (分钟):", self.var_interval)
+        add_row(9, "并发上传数 (1-4):", self.var_workers)
 
         ttk.Checkbutton(
             cfg_tab,
             text="单向镜像：本地删除的书籍同步从远端清理（保留 sync_manifest.json）",
             variable=self.var_delete,
-        ).grid(row=9, column=0, columnspan=3, sticky=tk.W, pady=(8, 12))
+        ).grid(row=10, column=0, columnspan=3, sticky=tk.W, pady=(8, 12))
 
         cfg_btns = ttk.Frame(cfg_tab)
-        cfg_btns.grid(row=10, column=0, columnspan=3, sticky=tk.W)
+        cfg_btns.grid(row=11, column=0, columnspan=3, sticky=tk.W)
         ttk.Button(cfg_btns, text="测试 OpenList 连接", command=self._on_test_conn).pack(side=tk.LEFT, padx=(0, 10))
         ttk.Button(cfg_btns, text="保存并立即应用", command=self._on_save_config).pack(side=tk.LEFT)
 
@@ -303,6 +305,7 @@ class SyncAppGUI:
         cfg.openlist_url = self.var_url.get().strip().rstrip("/")
         cfg.username = self.var_user.get().strip()
         cfg.password = self.var_pass.get()
+        cfg.api_token = self.var_token.get().strip()
         cfg.remote_root = "/" + self.var_remote.get().strip().strip("/")
         cfg.http_proxy = self.var_proxy.get().strip()
         cfg.debounce_seconds = max(2, int(self.var_debounce.get() or "8"))
@@ -325,7 +328,7 @@ class SyncAppGUI:
 
         def worker() -> None:
             try:
-                client = OpenListClient(cfg.openlist_url, cfg.username, cfg.password, cfg.http_proxy)
+                client = OpenListClient(cfg.openlist_url, cfg.username, cfg.password, cfg.http_proxy, cfg.api_token)
                 msg = client.test_connection(cfg.remote_root)
                 self.root.after(0, lambda: messagebox.showinfo("连接成功", msg))
             except Exception as exc:
