@@ -468,6 +468,10 @@ final class BackupSyncManager: ObservableObject {
 
         let jsonData = try encodePayload(from: appState)
         let isLAN = appState.routeManager.activeRoute.isLAN
+        let cloudCfg = cloudWebDAVConfig
+        let lanCfg = lanWebDAVConfig
+        let cloudPwd = WebDAVBackupConfig.loadPassword(slot: .cloud)
+        let lanPwd = WebDAVBackupConfig.loadPassword(slot: .lanPC)
 
         var cloudOk = false
         var cloudErr: String? = nil
@@ -477,12 +481,12 @@ final class BackupSyncManager: ObservableObject {
 
         // Run Cloud + LAN PC backups concurrently when in LAN mode
         async let cloudTask: (Bool, String?) = {
-            guard self.cloudWebDAVConfig.isConfigured else { return (false, nil) }
+            guard cloudCfg.isConfigured else { return (false, nil) }
             do {
                 try await self.uploadToSlot(
                     slot: .cloud,
-                    config: self.cloudWebDAVConfig,
-                    password: WebDAVBackupConfig.loadPassword(slot: .cloud),
+                    config: cloudCfg,
+                    password: cloudPwd,
                     jsonData: jsonData
                 )
                 return (true, nil)
@@ -492,7 +496,7 @@ final class BackupSyncManager: ObservableObject {
         }()
 
         async let lanTask: (Bool, Bool, String?) = {
-            guard self.lanWebDAVConfig.isConfigured else { return (false, false, nil) }
+            guard lanCfg.isConfigured else { return (false, false, nil) }
             guard isLAN else {
                 // WAN / Offline mode: strictly skip Local PC backup
                 return (false, true, nil)
@@ -500,8 +504,8 @@ final class BackupSyncManager: ObservableObject {
             do {
                 try await self.uploadToSlot(
                     slot: .lanPC,
-                    config: self.lanWebDAVConfig,
-                    password: WebDAVBackupConfig.loadPassword(slot: .lanPC),
+                    config: lanCfg,
+                    password: lanPwd,
                     jsonData: jsonData
                 )
                 return (true, false, nil)
