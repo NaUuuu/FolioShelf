@@ -216,7 +216,7 @@ enum BackupSyncError: LocalizedError {
 
 @MainActor
 final class BackupSyncManager: ObservableObject {
-    static let backupFileName = "FolioShelf-Backup.json"
+    nonisolated static let backupFileName = "FolioShelf-Backup.json"
 
     private static let autoEnabledKey = "folioshelf.backup.auto_enabled.v2"
     private static let lastBackupAtKey = "folioshelf.backup.last_at.v2"
@@ -482,7 +482,7 @@ final class BackupSyncManager: ObservableObject {
 
         // 4. Restore reader & app preferences
         payload.readerSettings.save()
-        appState.downloadStore.setMaxHistoryCount(payload.maxHistoryCount)
+        appState.downloadStore.maxHistoryCount = payload.maxHistoryCount
         defaults.set(payload.discoverCount, forKey: "folioshelf.discover.count.v2")
         defaults.set(payload.categoryRandomPickCount, forKey: "folioshelf.category.randomPickCount")
         defaults.set(payload.bookshelfSortRaw, forKey: "folioshelf.bookshelf.sort.v2")
@@ -526,7 +526,7 @@ final class BackupSyncManager: ObservableObject {
         var queuedCount = 0
         if autoDownloadShelfBooks && connected && !payload.shelfRoster.isEmpty {
             let missing = payload.shelfRoster.filter { item in
-                !appState.downloadStore.contains(bookId: item.bookId, format: item.format)
+                appState.downloadStore.existingRecord(bookId: item.bookId, format: item.format) == nil
             }
             queuedCount = missing.count
             if !missing.isEmpty {
@@ -586,18 +586,18 @@ final class BackupSyncManager: ObservableObject {
                     formatSizeBytes: fmt.sizeBytes
                 )
 
-                let saved = try appState.downloadStore.saveBookFile(
+                let saved = try appState.downloadStore.saveBook(
                     book: detail,
                     format: fmt.format,
-                    action: item.actionKind,
                     tempFileURL: tempURL,
                     suggestedFileName: suggestedName,
                     coverData: coverData,
+                    action: item.actionKind,
                     remoteFileSignature: remoteSig,
                     remoteLastModified: detail.lastModified
                 )
-                if item.isLocked {
-                    appState.downloadStore.setLocked(recordId: saved.id, locked: true)
+                if item.isLocked && !saved.isLocked {
+                    appState.downloadStore.toggleLock(saved)
                 }
                 succeeded += 1
             } catch {
