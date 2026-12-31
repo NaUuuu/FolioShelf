@@ -108,7 +108,8 @@ struct DownloadsView: View {
             .sheet(isPresented: $showLimitSheet) {
                 HistoryLimitSheet()
                     .environmentObject(downloadStore)
-                    .presentationDetents([.height(340)])
+                    .presentationDetents([.height(385)])
+                    .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showCleanupSheet) {
                 StorageCleanupSheet()
@@ -972,17 +973,20 @@ struct HistoryLimitSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 22) {
-                VStack(spacing: 6) {
+            VStack(spacing: 20) {
+                VStack(spacing: 8) {
                     Text("\(downloadStore.maxHistoryCount) 本")
                         .font(.system(size: 40, weight: .bold, design: .rounded))
                         .foregroundStyle(FolioTheme.accent)
-                    Text("超过此数量时，将按智能清理算法优先移除最不可能再读的书籍（阅读记录仍会永久保留）")
+                    Text("超出上限时，按智能算法优先移除最不想读的未锁定书籍，阅读进度与记录会永久保留。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 28)
                 }
-                .padding(.top, 8)
+                .padding(.top, 10)
 
                 Stepper(
                     "自定义上限：\(downloadStore.maxHistoryCount) 本",
