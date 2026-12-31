@@ -76,7 +76,8 @@ final class AppState: ObservableObject {
 
         self.downloadStore.evictionPriorityProvider = { [weak self] records in
             guard let self else { return records.reversed().map(\.id) }
-            return self.analyticsStore.rankCleanupCandidates(records).map { $0.record.id }
+            // Automatic quota eviction ranks purely by least-likely-to-read (ignores file size)
+            return self.analyticsStore.rankCleanupCandidates(records, considerFileSize: false).map { $0.record.id }
         }
 
         AppState.shared = self

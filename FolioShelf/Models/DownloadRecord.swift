@@ -37,6 +37,13 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
     let seriesIndex: Double?
     let remoteFileSignature: String?
     let remoteLastModified: String?
+    let isLocked: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, bookId, title, authors, format, fileName, fileSize, coverFileName
+        case savedAt, actionKind, seriesName, seriesIndex
+        case remoteFileSignature, remoteLastModified, isLocked
+    }
 
     init(
         id: UUID,
@@ -52,7 +59,8 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
         seriesName: String?,
         seriesIndex: Double?,
         remoteFileSignature: String? = nil,
-        remoteLastModified: String? = nil
+        remoteLastModified: String? = nil,
+        isLocked: Bool = false
     ) {
         self.id = id
         self.bookId = bookId
@@ -68,6 +76,26 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
         self.seriesIndex = seriesIndex
         self.remoteFileSignature = remoteFileSignature
         self.remoteLastModified = remoteLastModified
+        self.isLocked = isLocked
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        bookId = try c.decode(Int.self, forKey: .bookId)
+        title = try c.decode(String.self, forKey: .title)
+        authors = try c.decode(String.self, forKey: .authors)
+        format = try c.decode(String.self, forKey: .format)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        fileSize = try c.decode(Int64.self, forKey: .fileSize)
+        coverFileName = try c.decodeIfPresent(String.self, forKey: .coverFileName)
+        savedAt = try c.decode(Date.self, forKey: .savedAt)
+        actionKind = try c.decode(DownloadActionKind.self, forKey: .actionKind)
+        seriesName = try c.decodeIfPresent(String.self, forKey: .seriesName)
+        seriesIndex = try c.decodeIfPresent(Double.self, forKey: .seriesIndex)
+        remoteFileSignature = try c.decodeIfPresent(String.self, forKey: .remoteFileSignature)
+        remoteLastModified = try c.decodeIfPresent(String.self, forKey: .remoteLastModified)
+        isLocked = try c.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
     }
 
     var formattedSize: String {

@@ -116,16 +116,16 @@ struct DownloadsView: View {
                     .environmentObject(analyticsStore)
                     .presentationDetents([.large])
             }
-            .alert("清空书架本地文件", isPresented: $showClearConfirm) {
+            .alert("清空未锁定的书架文件", isPresented: $showClearConfirm) {
                 Button("取消", role: .cancel) {}
-                Button("全部移除", role: .destructive) {
+                Button("清空未锁定书籍", role: .destructive) {
                     FolioHaptics.medium()
                     withAnimation {
-                        downloadStore.clearAll()
+                        downloadStore.clearAll(keepLocked: true)
                     }
                 }
             } message: {
-                Text("将删除书架上所有本地缓存的电子书文件以释放空间，但你的所有阅读进度、时长与阅读记录都会永久保留在书库中。")
+                Text("将删除书架上所有未锁定的本地电子书文件以释放空间（已锁定的书籍会保留），且所有阅读进度、时长与阅读记录都会永久保留在书库中。")
             }
         }
     }
@@ -196,6 +196,15 @@ struct DownloadsView: View {
                         Text("/ \(downloadStore.maxHistoryCount) 本")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
+                        let lockedCount = downloadStore.records.filter(\.isLocked).count
+                        if lockedCount > 0 {
+                            Label("\(lockedCount) 本锁定", systemImage: "lock.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.orange.opacity(0.14)))
+                        }
                     }
                 }
 
@@ -370,6 +379,21 @@ struct DownloadsView: View {
                         localFallbackImage: downloadStore.localCoverImage(for: record)
                     )
 
+                    if record.isLocked {
+                        VStack {
+                            HStack {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(4.5)
+                                    .background(Circle().fill(Color.orange.opacity(0.92)))
+                                    .padding(5)
+                                Spacer()
+                            }
+                            Spacer()
+                        }
+                    }
+
                     if status != .unread {
                         let color = FolioTheme.statusColor(for: status)
                         Image(systemName: status.systemImage)
@@ -447,6 +471,17 @@ struct DownloadsView: View {
         }
 
         Button {
+            FolioHaptics.selection()
+            downloadStore.toggleLock(record)
+            CopyFeedbackCenter.shared.showNotice(record.isLocked ? "已取消锁定《\(record.title)》" : "已锁定《\(record.title)》，将永不自动清理")
+        } label: {
+            Label(
+                record.isLocked ? "取消锁定" : "锁定不清理",
+                systemImage: record.isLocked ? "lock.open" : "lock.fill"
+            )
+        }
+
+        Button {
             downloadStore.markShared(record)
             shareURL = downloadStore.localFileURL(for: record)
             showShareSheet = true
@@ -518,6 +553,13 @@ struct DownloadsView: View {
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                             Spacer(minLength: 4)
+                            if record.isLocked {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.orange)
+                                    .padding(4)
+                                    .background(Circle().fill(Color.orange.opacity(0.14)))
+                            }
                             ReadStatusBadge(status: status)
                         }
 
@@ -607,6 +649,14 @@ struct DownloadsView: View {
                     }
 
                     Button {
+                        FolioHaptics.selection()
+                        downloadStore.toggleLock(record)
+                        CopyFeedbackCenter.shared.showNotice(record.isLocked ? "已取消锁定《\(record.title)》" : "已锁定《\(record.title)》，将永不自动清理")
+                    } label: {
+                        Label(record.isLocked ? "取消锁定" : "锁定不清理", systemImage: record.isLocked ? "lock.open" : "lock.fill")
+                    }
+
+                    Button {
                         FolioHaptics.light()
                         downloadStore.markShared(record)
                         shareURL = downloadStore.localFileURL(for: record)
@@ -643,62 +693,15 @@ struct DownloadsView: View {
         .padding(14)
         .liquidGlassCard(cornerRadius: 20, padding: 0)
         .contextMenu {
-            Button {
-                appState.openReader(for: record)
-            } label: {
-                Label(progress > 0.01 ? "继续阅读" : "开始阅读", systemImage: "book.fill")
-            }
-
-            if appState.isAuthenticated {
-                NavigationLink(value: AppRoute.bookDetail(record.bookId)) {
-                    Label("查看书籍详情", systemImage: "info.circle")
-                }
-            }
-
-            Button {
-                downloadStore.markShared(record)
-                shareURL = downloadStore.localFileURL(for: record)
-                showShareSheet = true
-            } label: {
-                Label("分享电子书", systemImage: "square.and.arrow.up")
-            }
-
-            Divider()
-
-            Button {
-                CopyFeedbackCenter.shared.copy(record.title, label: "书名")
-            } label: {
-                Label("复制书名", systemImage: "book")
-            }
-
-            Button {
-                CopyFeedbackCenter.shared.copy(record.authors, label: "作者")
-            } label: {
-                Label("复制作者", systemImage: "person")
-            }
-
-            Button {
-                CopyFeedbackCenter.shared.copy(record.fileName, label: "文件名")
-            } label: {
-                Label("复制文件名", systemImage: "doc.on.doc")
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
-                withAnimation {
-                    downloadStore.delete(record)
-                }
-            } label: {
-                Label("移出书架（保留阅读记录）", systemImage: "trash")
-            }
+            shelfContextMenuItems(record: record, progress: progress)
         }
     }
 
     private func smartBadgeColor(for status: ReadStatusOption, reason: String) -> Color {
         if status == .finished { return .green }
-        if status == .didNotFinish { return .gray }
+        if status == .didNotFinish || reason.contains("弃读") { return .gray }
         if status == .onHold { return .orange }
+        if reason.contains("下一卷") || reason.contains("接续") { return .purple }
         if reason.contains("热读") || reason.contains("即将读完") { return FolioTheme.accent }
         return .blue
     }
@@ -734,7 +737,8 @@ struct StorageCleanupSheet: View {
     @State private var showConfirmDelete: Bool = false
 
     private var candidates: [CleanupCandidateItem] {
-        analyticsStore.rankCleanupCandidates(downloadStore.records)
+        // Manual cleanup considers file size so users can reclaim the most iPhone storage efficiently
+        analyticsStore.rankCleanupCandidates(downloadStore.records, considerFileSize: true)
     }
 
     private var recommendedCandidates: [CleanupCandidateItem] {
@@ -822,9 +826,14 @@ struct StorageCleanupSheet: View {
                 } else {
                     List {
                         ForEach(candidates) { item in
-                            let isSelected = selectedIds.contains(item.record.id)
+                            let isLocked = item.record.isLocked
+                            let isSelected = !isLocked && selectedIds.contains(item.record.id)
                             Button {
                                 FolioHaptics.selection()
+                                if isLocked {
+                                    CopyFeedbackCenter.shared.showNotice("《\(item.record.title)》已锁定，如需清理请先在书架取消锁定")
+                                    return
+                                }
                                 if isSelected {
                                     selectedIds.remove(item.record.id)
                                 } else {
@@ -832,9 +841,16 @@ struct StorageCleanupSheet: View {
                                 }
                             } label: {
                                 HStack(spacing: 12) {
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .font(.title3)
-                                        .foregroundStyle(isSelected ? .red : .secondary)
+                                    if isLocked {
+                                        Image(systemName: "lock.fill")
+                                            .font(.body)
+                                            .foregroundStyle(.orange)
+                                            .frame(width: 24)
+                                    } else {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isSelected ? .red : .secondary)
+                                    }
 
                                     BookCoverView(
                                         coverPath: nil,
@@ -859,13 +875,15 @@ struct StorageCleanupSheet: View {
                                         }
 
                                         HStack(spacing: 6) {
-                                            Text(item.isRecommendedToDelete ? "建议清理" : "建议保留")
+                                            let badgeTitle = isLocked ? "已锁定" : (item.isRecommendedToDelete ? "建议清理" : "建议保留")
+                                            let badgeColor: Color = isLocked ? .orange : (item.isRecommendedToDelete ? .orange : .green)
+                                            Text(badgeTitle)
                                                 .font(.system(size: 10, weight: .bold))
-                                                .foregroundStyle(item.isRecommendedToDelete ? .orange : .green)
+                                                .foregroundStyle(badgeColor)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
                                                 .background(
-                                                    Capsule().fill((item.isRecommendedToDelete ? Color.orange : Color.green).opacity(0.14))
+                                                    Capsule().fill(badgeColor.opacity(0.14))
                                                 )
 
                                             Text(item.reason)
@@ -875,6 +893,7 @@ struct StorageCleanupSheet: View {
                                         }
                                     }
                                 }
+                                .opacity(isLocked ? 0.72 : 1.0)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)

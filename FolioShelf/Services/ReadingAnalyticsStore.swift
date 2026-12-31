@@ -434,17 +434,20 @@ final class ReadingAnalyticsStore: ObservableObject {
     // MARK: - Humanized "最想读的书" (Next-to-Read) Ranking Algorithm
 
     /// Ranks bookshelf records by how likely the user wants to open and read each book RIGHT NOW.
-    /// Integrates 6 humanized signals:
+    /// Integrates 8 humanized signals:
     /// 1. Recency momentum (exponential decay)
     /// 2. 14-day reading frequency & consistency
     /// 3. Session immersion depth (duration & investment)
     /// 4. Time-of-day circadian habit match (current hour vs historical reading hours)
     /// 5. Zeigarnik completion pull (15%–92% boost, finishing-soon pull, fresh-added curiosity)
     /// 6. Global taste affinity (matching user's favorite tags/authors across the library)
+    /// 7. Series predecessor propagation (boosts sequels when prior volume is finished/actively read; penalizes sequels of dropped/paused series)
+    /// 8. Modest reading investment weight (total reading time + bookmarks/highlights)
     func rankBookshelf(_ records: [DownloadRecord], sort: ShelfSortOption) -> [ShelfRankedItem] {
         let now = Date()
         let currentHour = Calendar.current.component(.hour, from: now)
         let tasteProfile = buildGlobalTasteProfile()
+        let seriesSnapshots = buildSeriesVolumeSnapshots(records: records)
 
         let ranked: [ShelfRankedItem] = records.map { rec in
             let st = statsByBookId[rec.bookId]
@@ -453,7 +456,8 @@ final class ReadingAnalyticsStore: ObservableObject {
                 stats: st,
                 now: now,
                 currentHour: currentHour,
-                taste: tasteProfile
+                taste: tasteProfile,
+                seriesSnapshots: seriesSnapshots
             )
             return ShelfRankedItem(record: rec, stats: st, score: score, reasonBadge: badge)
         }
@@ -487,12 +491,150 @@ final class ReadingAnalyticsStore: ObservableObject {
         }
     }
 
+    private struct SeriesVolumeInfo {
+        let bookId: Int
+        let seriesIndex: Double
+        let status: ReadStatusOption
+        let isFinished: Bool
+        let progress: Double
+        let lastReadAt: Date?
+        let finishedAt: Date?
+        let recentSessionCount: Int
+    }
+
+    private func buildSeriesVolumeSnapshots(records: [DownloadRecord]) -> [String: [SeriesVolumeInfo]] {
+        let cutoff14d = Date().addingTimeInterval(-14 * 86400)
+        var bySeries: [String: [Int: SeriesVolumeInfo]] = [:]
+
+        // 1. Include all lifetime stats (so even if Vol. 1 was removed from shelf after finishing, we remember it!)
+        for (_, st) in statsByBookId {
+            guard let rawSeries = st.seriesName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawSeries.isEmpty,
+                  let idx = st.seriesIndex else { continue }
+            let key = rawSeries.lowercased()
+            let recentCount = st.sessions.filter { $0.startedAt >= cutoff14d }.count
+            bySeries[key, default: [:]][st.bookId] = SeriesVolumeInfo(
+                bookId: st.bookId,
+                seriesIndex: idx,
+                status: st.currentStatus,
+                isFinished: st.currentStatus == .finished || st.isPermanentlyFinished,
+                progress: st.currentProgress,
+                lastReadAt: st.lastReadAt,
+                finishedAt: st.finishedAt,
+                recentSessionCount: recentCount
+            )
+        }
+
+        // 2. Include any shelf books whose series metadata hasn't been written into statsByBookId yet
+        for rec in records {
+            guard let rawSeries = rec.seriesName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawSeries.isEmpty,
+                  let idx = rec.seriesIndex else { continue }
+            let key = rawSeries.lowercased()
+            if bySeries[key]?[rec.bookId] == nil {
+                let st = statsByBookId[rec.bookId]
+                let recentCount = st?.sessions.filter { $0.startedAt >= cutoff14d }.count ?? 0
+                bySeries[key, default: [:]][rec.bookId] = SeriesVolumeInfo(
+                    bookId: rec.bookId,
+                    seriesIndex: idx,
+                    status: st?.currentStatus ?? .unread,
+                    isFinished: st?.currentStatus == .finished || st?.isPermanentlyFinished == true,
+                    progress: st?.currentProgress ?? 0,
+                    lastReadAt: st?.lastReadAt,
+                    finishedAt: st?.finishedAt,
+                    recentSessionCount: recentCount
+                )
+            }
+        }
+
+        return bySeries.mapValues { dict in
+            dict.values.sorted { $0.seriesIndex < $1.seriesIndex }
+        }
+    }
+
+    /// Computes a bounded, modest investment score (0 ... 10 pts) from lifetime reading time + bookmarks/highlights.
+    private func computeInvestmentProtection(stats: BookReadingStats?) -> Double {
+        guard let st = stats else { return 0 }
+        let hours = max(0, st.totalReadingSeconds / 3600.0)
+        let annotations = st.bookmarks.count + st.highlights.count
+        let timePts = min(4.5, log(1.0 + hours) * 2.2)
+        let annoPts = min(5.5, log(1.0 + Double(annotations)) * 2.0)
+        return min(10.0, timePts + annoPts)
+    }
+
+    /// Propagates series momentum from the nearest preceding volume(s) to queued sequel volumes:
+    /// - Prior volume finished -> strong boost (strongest for immediate next volume, attenuating for later volumes)
+    /// - Prior volume actively/frequently read -> proportional warm-up boost
+    /// - Prior volume paused (onHold) -> gentle penalty
+    /// - Prior volume dropped (didNotFinish) -> strong downward penalty so sequels drop in priority & become cleanup candidates
+    private func computeSeriesContinuationDelta(
+        record: DownloadRecord,
+        stats: BookReadingStats?,
+        now: Date,
+        seriesSnapshots: [String: [SeriesVolumeInfo]]
+    ) -> (delta: Double, reason: String?) {
+        let rawSeries = (record.seriesName ?? stats?.seriesName)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !rawSeries.isEmpty, let myIndex = record.seriesIndex ?? stats?.seriesIndex else {
+            return (0, nil)
+        }
+        guard let volumes = seriesSnapshots[rawSeries.lowercased()], volumes.count >= 2 else {
+            return (0, nil)
+        }
+
+        // Find the nearest preceding volume(s) that have meaningful status/activity
+        let predecessors = volumes.filter { $0.bookId != record.bookId && $0.seriesIndex < myIndex }
+        guard !predecessors.isEmpty else { return (0, nil) }
+
+        // Prefer the immediately preceding volume; if it's completely unread, check the latest engaged earlier volume
+        let nearestEngaged = predecessors.reversed().first { $0.status != .unread || $0.isFinished || $0.progress > 0.01 }
+        guard let prev = nearestEngaged else { return (0, nil) }
+
+        let gap = max(1.0, myIndex - prev.seriesIndex)
+        let gapDecay = exp(-(gap - 1.0) * 0.65) // gap 1 -> 1.0, gap 2 -> 0.52, gap 3 -> 0.27
+
+        if prev.status == .didNotFinish {
+            // Dropped an earlier volume -> strongly demote sequels (even several volumes ahead!)
+            let penalty = -18.0 * max(0.55, gapDecay)
+            return (penalty, "前作已弃读")
+        }
+
+        if prev.isFinished {
+            let refDate = prev.finishedAt ?? prev.lastReadAt
+            let daysSince = refDate.map { max(0, now.timeIntervalSince($0) / 86400.0) } ?? 10.0
+            let recencyFactor = 0.48 + 0.52 * exp(-daysSince / 14.0)
+            let boost = 24.0 * recencyFactor * gapDecay
+            return (boost, gap <= 1.1 ? "系列下一卷 · 接续前作" : "同系列续卷")
+        }
+
+        if prev.status == .inProgress {
+            // Active reading on prior volume warms up its sequels proportionally to prior volume's momentum & progress
+            let hoursSince = prev.lastReadAt.map { max(0, now.timeIntervalSince($0) / 3600.0) } ?? 96.0
+            let recency = exp(-hoursSince / 96.0)
+            let freqFactor = min(1.0, log(1.0 + Double(prev.recentSessionCount)) / log(6.0))
+            let progressFactor = 0.35 + 0.65 * min(1.0, max(0, prev.progress))
+            let momentum = max(0.25, 0.45 * recency + 0.25 * freqFactor + 0.30 * progressFactor)
+            let boost = 16.0 * momentum * gapDecay
+            if boost >= 5.5 {
+                return (boost, gap <= 1.1 ? "前作热读中 · 下一卷" : "前作热读中 · 续卷")
+            }
+            return (boost, nil)
+        }
+
+        if prev.status == .onHold {
+            let penalty = -6.5 * max(0.45, gapDecay)
+            return (penalty, nil)
+        }
+
+        return (0, nil)
+    }
+
     private func computeNextToReadScore(
         record: DownloadRecord,
         stats: BookReadingStats?,
         now: Date,
         currentHour: Int,
-        taste: GlobalTasteProfile
+        taste: GlobalTasteProfile,
+        seriesSnapshots: [String: [SeriesVolumeInfo]]
     ) -> (Double, String) {
         let status = stats?.currentStatus ?? .unread
         let progress = stats?.currentProgress ?? 0
@@ -500,7 +642,8 @@ final class ReadingAnalyticsStore: ObservableObject {
         // Finished books stay politely below active/unread reads unless specifically re-opened very recently
         if status == .finished || stats?.isPermanentlyFinished == true {
             let recency = stats?.lastReadAt.map { exp(-max(0, now.timeIntervalSince($0)) / (3600 * 48)) * 12 } ?? 0
-            return (10.0 + recency, "已读完")
+            let invest = computeInvestmentProtection(stats: stats) * 0.35
+            return (10.0 + recency + invest, "已读完")
         }
 
         // Dropped books rank lowest unless freshly re-engaged
@@ -576,7 +719,7 @@ final class ReadingAnalyticsStore: ObservableObject {
             score += 5.0
         }
 
-        // 6. Global Taste Affinity (0...12 pts) — helps prioritize which unread/shelved book fits your taste best
+        // 6. Global Taste Affinity (-6...+12 pts)
         if let st = stats {
             var tasteBonus: Double = 0
             for tag in st.tags {
@@ -592,44 +735,95 @@ final class ReadingAnalyticsStore: ObservableObject {
             }
         }
 
+        // 7. Series Predecessor Weight Propagation (-18 ... +24 pts)
+        // Applies especially to pre-downloaded waiting sequels (low/no personal reading yet)
+        if progress < 0.15 {
+            let (seriesDelta, seriesReason) = computeSeriesContinuationDelta(
+                record: record,
+                stats: stats,
+                now: now,
+                seriesSnapshots: seriesSnapshots
+            )
+            score += seriesDelta
+            if let seriesReason, (seriesDelta >= 7.0 || seriesDelta <= -10.0) {
+                topReason = seriesReason
+            }
+        }
+
+        // 8. Modest Reading Investment Bonus (0 ... +5 pts) from total time & bookmarks/highlights
+        let investBonus = computeInvestmentProtection(stats: stats) * 0.5
+        score += investBonus
+
         // Gentle dampening for on-hold books so active reads stay on top
         if status == .onHold {
             score *= 0.65
             topReason = "搁置待续"
         }
 
-        return (score, topReason)
+        return (max(1.0, score), topReason)
     }
 
-    // MARK: - Smart Storage Cleanup Advisor
+    // MARK: - Smart Storage Cleanup Advisor & Auto-Eviction Engine
 
-    /// Ranks shelf books by deletion suitability (highest = best to delete to reclaim iPhone storage).
-    /// Protects active in-progress books and prioritizes finished, dropped, stale, and large books.
-    func rankCleanupCandidates(_ records: [DownloadRecord]) -> [CleanupCandidateItem] {
+    /// Ranks shelf books by deletion suitability (highest = best to delete).
+    /// - `considerFileSize == true` (manual "智能清理"): rewards reclaiming big files.
+    /// - `considerFileSize == false` (automatic quota eviction): purely evicts least-likely-to-read books,
+    ///   never penalizing large unread illustrated books.
+    /// - Locked books (`record.isLocked == true`) are strictly protected at the bottom and never recommended/evicted.
+    func rankCleanupCandidates(_ records: [DownloadRecord], considerFileSize: Bool = true) -> [CleanupCandidateItem] {
         let now = Date()
+        let seriesSnapshots = buildSeriesVolumeSnapshots(records: records)
         let nextToReadMap = Dictionary(
             uniqueKeysWithValues: rankBookshelf(records, sort: .smartNextToRead).map { ($0.record.id, $0.score) }
         )
 
         return records.map { rec in
             let st = statsByBookId[rec.bookId]
+            if rec.isLocked {
+                return CleanupCandidateItem(
+                    record: rec,
+                    stats: st,
+                    cleanupScore: -999.0,
+                    reason: "已锁定 · 永不自动清理",
+                    isRecommendedToDelete: false
+                )
+            }
+
             let status = st?.currentStatus ?? .unread
             let nextScore = nextToReadMap[rec.id] ?? 25.0
             let sizeMB = Double(rec.fileSize) / (1024.0 * 1024.0)
-            let sizeBonus = min(22.0, log(1.0 + sizeMB) * 6.0)
+            let sizeBonus = considerFileSize ? min(22.0, log(1.0 + sizeMB) * 6.0) : 0.0
 
-            var score: Double = sizeBonus + max(0, (60.0 - nextScore) * 0.45)
+            var score: Double = sizeBonus + max(0, (60.0 - nextScore) * 0.48)
             var reasons: [String] = []
 
             if status == .finished || st?.isPermanentlyFinished == true {
                 score += 48.0
                 reasons.append("已读完（数据永久保留）")
             } else if status == .didNotFinish {
-                score += 42.0
+                score += 44.0
                 reasons.append("已弃读")
             } else if status == .onHold {
                 score += 22.0
                 reasons.append("已搁置")
+            }
+
+            // Series propagation in cleanup: sequels of a dropped series become higher cleanup priority;
+            // immediate sequels of an actively-read/just-finished volume get protected!
+            if (st?.currentProgress ?? 0) < 0.15 && status != .finished {
+                let (seriesDelta, seriesReason) = computeSeriesContinuationDelta(
+                    record: rec,
+                    stats: st,
+                    now: now,
+                    seriesSnapshots: seriesSnapshots
+                )
+                if seriesDelta <= -10.0 {
+                    score += min(24.0, abs(seriesDelta) * 1.1)
+                    if let sr = seriesReason { reasons.append(sr) }
+                } else if seriesDelta >= 10.0 {
+                    score -= min(18.0, seriesDelta * 0.7)
+                    reasons.append("系列下一卷 · 建议保留")
+                }
             }
 
             if let lastRead = st?.lastReadAt {
@@ -653,12 +847,21 @@ final class ReadingAnalyticsStore: ObservableObject {
                 }
             }
 
-            if sizeMB >= 15 {
+            // Modest protection (up to -10 pts) for books with high reading time / bookmarks / highlights
+            let investProtection = computeInvestmentProtection(stats: st)
+            if investProtection > 0.5 {
+                score -= investProtection
+                if investProtection >= 6.0 && (status == .finished || status == .onHold) {
+                    reasons.append("含多处书签/划线")
+                }
+            }
+
+            if considerFileSize && sizeMB >= 15 {
                 reasons.append(String(format: "占 %.1f MB", sizeMB))
             }
 
             let reasonText = reasons.isEmpty ? "低优先级缓存" : reasons.prefix(2).joined(separator: " · ")
-            let recommended = score >= 45.0
+            let recommended = score >= (considerFileSize ? 45.0 : 38.0)
             return CleanupCandidateItem(
                 record: rec,
                 stats: st,
@@ -669,7 +872,7 @@ final class ReadingAnalyticsStore: ObservableObject {
         }
         .sorted { lhs, rhs in
             if abs(lhs.cleanupScore - rhs.cleanupScore) > 0.01 { return lhs.cleanupScore > rhs.cleanupScore }
-            return lhs.record.fileSize > rhs.record.fileSize
+            return considerFileSize ? (lhs.record.fileSize > rhs.record.fileSize) : (lhs.record.savedAt < rhs.record.savedAt)
         }
     }
 

@@ -101,9 +101,11 @@ final class DownloadHistoryStore: ObservableObject {
         let storedFileName = "\(book.id)_\(sanitizedName)"
         let destinationURL = baseDirectory.appendingPathComponent(storedFileName)
 
-        // Remove any previous entry for the same (bookId, format)
+        // Remove any previous entry for the same (bookId, format), preserving its lock state if already locked
+        var preservedLock = false
         if let existingIdx = records.firstIndex(where: { $0.bookId == book.id && $0.format.uppercased() == normalizedFormat }) {
             let old = records.remove(at: existingIdx)
+            preservedLock = old.isLocked
             if old.fileName != storedFileName {
                 try? FileManager.default.removeItem(at: localFileURL(for: old))
             }
@@ -143,7 +145,8 @@ final class DownloadHistoryStore: ObservableObject {
             seriesName: book.series?.name,
             seriesIndex: book.seriesIndex,
             remoteFileSignature: remoteFileSignature,
-            remoteLastModified: remoteLastModified ?? book.lastModified
+            remoteLastModified: remoteLastModified ?? book.lastModified,
+            isLocked: preservedLock
         )
 
         records.insert(record, at: 0)
@@ -153,7 +156,7 @@ final class DownloadHistoryStore: ObservableObject {
     }
 
     /// Atomically replaces the local file of an existing bookshelf record after detecting a PC-side edit,
-    /// keeping the record's UUID, savedAt timestamp, and actionKind intact.
+    /// keeping the record's UUID, savedAt timestamp, actionKind, and lock state intact.
     @discardableResult
     func replaceRecordFile(
         existingRecordId: UUID,
@@ -220,7 +223,8 @@ final class DownloadHistoryStore: ObservableObject {
             seriesName: book.series?.name,
             seriesIndex: book.seriesIndex,
             remoteFileSignature: remoteFileSignature,
-            remoteLastModified: remoteLastModified ?? book.lastModified
+            remoteLastModified: remoteLastModified ?? book.lastModified,
+            isLocked: old.isLocked
         )
         records[idx] = updated
         persist()
@@ -245,7 +249,33 @@ final class DownloadHistoryStore: ObservableObject {
             seriesName: old.seriesName,
             seriesIndex: old.seriesIndex,
             remoteFileSignature: signature,
-            remoteLastModified: lastModified ?? old.remoteLastModified
+            remoteLastModified: lastModified ?? old.remoteLastModified,
+            isLocked: old.isLocked
+        )
+        records[idx] = updated
+        persist()
+    }
+
+    /// Toggles the "Lock on Bookshelf" pin so a book is never evicted by quota or smart cleanup.
+    func toggleLock(_ record: DownloadRecord) {
+        guard let idx = records.firstIndex(where: { $0.id == record.id }) else { return }
+        let old = records[idx]
+        let updated = DownloadRecord(
+            id: old.id,
+            bookId: old.bookId,
+            title: old.title,
+            authors: old.authors,
+            format: old.format,
+            fileName: old.fileName,
+            fileSize: old.fileSize,
+            coverFileName: old.coverFileName,
+            savedAt: old.savedAt,
+            actionKind: old.actionKind,
+            seriesName: old.seriesName,
+            seriesIndex: old.seriesIndex,
+            remoteFileSignature: old.remoteFileSignature,
+            remoteLastModified: old.remoteLastModified,
+            isLocked: !old.isLocked
         )
         records[idx] = updated
         persist()
@@ -269,7 +299,8 @@ final class DownloadHistoryStore: ObservableObject {
             seriesName: old.seriesName,
             seriesIndex: old.seriesIndex,
             remoteFileSignature: old.remoteFileSignature,
-            remoteLastModified: old.remoteLastModified
+            remoteLastModified: old.remoteLastModified,
+            isLocked: old.isLocked
         )
         records.insert(updated, at: 0)
         enforceLimit(protecting: updated.id)
@@ -300,11 +331,16 @@ final class DownloadHistoryStore: ObservableObject {
         persist()
     }
 
-    func clearAll() {
-        for rec in records {
+    func clearAll(keepLocked: Bool = true) {
+        let toRemove = keepLocked ? records.filter { !$0.isLocked } : records
+        for rec in toRemove {
             removeFiles(for: rec)
         }
-        records.removeAll()
+        if keepLocked {
+            records.removeAll { !$0.isLocked }
+        } else {
+            records.removeAll()
+        }
         persist()
     }
 
@@ -313,10 +349,13 @@ final class DownloadHistoryStore: ObservableObject {
         let overflowCount = records.count - maxHistoryCount
         guard overflowCount > 0 else { return }
 
+        // Locked books are NEVER evicted automatically by quota limits
+        let lockedIds = Set(records.filter(\.isLocked).map(\.id))
+
         var idsToEvict = Set<UUID>()
         if let rankedIds = evictionPriorityProvider?(records), !rankedIds.isEmpty {
             for candidateId in rankedIds {
-                if candidateId == protectedId { continue }
+                if candidateId == protectedId || lockedIds.contains(candidateId) { continue }
                 idsToEvict.insert(candidateId)
                 if idsToEvict.count >= overflowCount { break }
             }
@@ -325,12 +364,13 @@ final class DownloadHistoryStore: ObservableObject {
         // Fallback if provider wasn't attached yet (e.g. during early init before AppState wires it)
         if idsToEvict.count < overflowCount {
             for rec in records.reversed() {
-                if rec.id == protectedId || idsToEvict.contains(rec.id) { continue }
+                if rec.id == protectedId || lockedIds.contains(rec.id) || idsToEvict.contains(rec.id) { continue }
                 idsToEvict.insert(rec.id)
                 if idsToEvict.count >= overflowCount { break }
             }
         }
 
+        guard !idsToEvict.isEmpty else { return }
         let toRemove = records.filter { idsToEvict.contains($0.id) }
         for rec in toRemove {
             removeFiles(for: rec)
