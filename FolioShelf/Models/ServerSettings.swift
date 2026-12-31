@@ -43,7 +43,7 @@ enum ActiveRoute: Equatable {
         case .unconfigured: return "未配置"
         case .detecting: return "检测中"
         case .lan: return "局域网"
-        case .wan: return "外网"
+        case .wan: return "外网只读"
         case .offline: return "离线"
         }
     }
@@ -60,6 +60,11 @@ enum ActiveRoute: Equatable {
 
     var isLAN: Bool {
         if case .lan = self { return true }
+        return false
+    }
+
+    var isWAN: Bool {
+        if case .wan = self { return true }
         return false
     }
 

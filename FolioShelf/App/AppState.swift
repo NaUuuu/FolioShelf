@@ -22,6 +22,20 @@ final class AppState: ObservableObject {
     @Published var bookMutationVersion: Int = 0
     @Published var readStatusOverrides: [Int: ReadStatusOption] = [:]
 
+    /// Deferred Calibre write-back queue: reading status changes made while on WAN (read-only)
+    /// or Offline are stored locally and automatically synced once connected to the LAN primary server.
+    @Published var pendingLANReadStatusSyncs: [Int: ReadStatusOption] = [:]
+    private static let pendingLANSyncKey = "folioshelf.pending_lan_read_status.v1"
+
+    /// True ONLY when authenticated against the primary LAN server (WAN backend is strictly read-only).
+    var canWriteToServer: Bool {
+        isAuthenticated && routeManager.activeRoute.isLAN
+    }
+
+    var isWANReadOnly: Bool {
+        routeManager.activeRoute.isWAN
+    }
+
     // Global import/share-in staging state
     @Published var pendingImportFiles: [IncomingBookFile] = []
     @Published var importTargetBook: BookDetail? = nil
@@ -62,17 +76,36 @@ final class AppState: ObservableObject {
         self.analyticsStore = ReadingAnalyticsStore()
         self.backupManager = BackupSyncManager()
 
-        rm.onRouteChanged = { [weak self] _ in
+        // Restore persisted pending LAN read-status write-back queue
+        if let raw = UserDefaults.standard.dictionary(forKey: Self.pendingLANSyncKey) as? [String: String] {
+            var restored: [Int: ReadStatusOption] = [:]
+            for (k, v) in raw {
+                if let bid = Int(k), let st = ReadStatusOption(rawValue: v) {
+                    restored[bid] = st
+                }
+            }
+            self.pendingLANReadStatusSyncs = restored
+            for (bid, st) in restored {
+                self.readStatusOverrides[bid] = st
+            }
+        }
+
+        rm.onRouteChanged = { [weak self] newRoute in
             guard let self else { return }
             self.api.invalidateAuthState()
+            if newRoute.isLAN {
+                Task { [weak self] in
+                    await self?.flushPendingLANWritesIfPossible()
+                }
+            }
         }
 
         self.analyticsStore.onStatusSyncNeeded = { [weak self] bookId, newStatus in
             guard let self else { return }
             self.readStatusOverrides[bookId] = newStatus
             Task { [weak self] in
-                guard let self, self.isAuthenticated else { return }
-                try? await self.api.setBookReadStatus(bookId: bookId, status: newStatus)
+                guard let self else { return }
+                await self.syncOrQueueReadStatus(bookId: bookId, status: newStatus)
             }
         }
 
@@ -134,6 +167,11 @@ final class AppState: ObservableObject {
             let user = try await api.login(username: config.username, password: password)
             currentUser = user
             isAuthenticated = true
+            if routeManager.activeRoute.isLAN {
+                Task { [weak self] in
+                    await self?.flushPendingLANWritesIfPossible()
+                }
+            }
         } catch {
             isAuthenticated = false
             authErrorMessage = error.localizedDescription
@@ -174,6 +212,11 @@ final class AppState: ObservableObject {
             libraryRefreshToken = UUID()
             backupManager.scheduleAutoBackup(appState: self, delaySeconds: 1.0)
             presentPendingImportIfReady()
+            if routeManager.activeRoute.isLAN {
+                Task { [weak self] in
+                    await self?.flushPendingLANWritesIfPossible()
+                }
+            }
             return nil
         } catch {
             isAuthenticated = false
@@ -201,7 +244,98 @@ final class AppState: ObservableObject {
             analyticsStore.applyManualStatus(bookId: bookId, status: status, title: title, authors: authors, tags: tags)
         }
         readStatusOverrides[bookId] = status
-        try await api.setBookReadStatus(bookId: bookId, status: status)
+        if canWriteToServer {
+            do {
+                try await api.setBookReadStatus(bookId: bookId, status: status)
+                removePendingLANReadStatus(bookId: bookId)
+            } catch {
+                // Keep locally & queue for LAN retry so user never loses state transitions
+                enqueuePendingLANReadStatus(bookId: bookId, status: status)
+                throw error
+            }
+        } else {
+            // WAN (read-only) or Offline: defer Calibre write-back until connected to LAN
+            enqueuePendingLANReadStatus(bookId: bookId, status: status)
+        }
+    }
+
+    func syncOrQueueReadStatus(bookId: Int, status: ReadStatusOption) async {
+        if canWriteToServer {
+            do {
+                try await api.setBookReadStatus(bookId: bookId, status: status)
+                removePendingLANReadStatus(bookId: bookId)
+            } catch {
+                enqueuePendingLANReadStatus(bookId: bookId, status: status)
+            }
+        } else {
+            enqueuePendingLANReadStatus(bookId: bookId, status: status)
+        }
+    }
+
+    func enqueuePendingLANReadStatus(bookId: Int, status: ReadStatusOption) {
+        pendingLANReadStatusSyncs[bookId] = status
+        persistPendingLANReadStatus()
+        backupManager.scheduleAutoBackup(appState: self, delaySeconds: 3.0)
+    }
+
+    func removePendingLANReadStatus(bookId: Int) {
+        guard pendingLANReadStatusSyncs.removeValue(forKey: bookId) != nil else { return }
+        persistPendingLANReadStatus()
+    }
+
+    func replacePendingLANReadStatuses(_ restored: [Int: ReadStatusOption]) {
+        pendingLANReadStatusSyncs = restored
+        for (bid, st) in restored {
+            readStatusOverrides[bid] = st
+        }
+        persistPendingLANReadStatus()
+    }
+
+    private func persistPendingLANReadStatus() {
+        var encoded: [String: String] = [:]
+        for (k, v) in pendingLANReadStatusSyncs {
+            encoded[String(k)] = v.rawValue
+        }
+        UserDefaults.standard.set(encoded, forKey: Self.pendingLANSyncKey)
+    }
+
+    /// Flushes all deferred reading-status changes to the primary LAN Calibre server.
+    @discardableResult
+    func flushPendingLANWritesIfPossible() async -> Int {
+        guard routeManager.activeRoute.isLAN, !pendingLANReadStatusSyncs.isEmpty else { return 0 }
+        // Ensure logged in against LAN server if route just flipped from WAN -> LAN
+        if !isAuthenticated {
+            let password = ServerConfig.loadPassword()
+            if let user = try? await api.login(username: config.username, password: password) {
+                currentUser = user
+                isAuthenticated = true
+            } else {
+                return 0
+            }
+        }
+
+        let snapshot = pendingLANReadStatusSyncs
+        var syncedCount = 0
+        for (bookId, status) in snapshot {
+            guard routeManager.activeRoute.isLAN else { break }
+            do {
+                try await api.setBookReadStatus(bookId: bookId, status: status)
+                // Only clear if status wasn't superseded while request was in flight
+                if pendingLANReadStatusSyncs[bookId] == status {
+                    pendingLANReadStatusSyncs.removeValue(forKey: bookId)
+                }
+                syncedCount += 1
+            } catch {
+                // Leave in queue for next LAN opportunity
+                continue
+            }
+        }
+        if syncedCount > 0 {
+            persistPendingLANReadStatus()
+            backupManager.scheduleAutoBackup(appState: self, delaySeconds: 2.0)
+            CopyFeedbackCenter.shared.showNotice("已将 \(syncedCount) 条阅读状态同步回局域网书库")
+        }
+        return syncedCount
     }
 
     @discardableResult
@@ -376,6 +510,9 @@ final class AppState: ObservableObject {
                 currentUser = user
                 isAuthenticated = true
                 libraryRefreshToken = UUID()
+                if routeManager.activeRoute.isLAN {
+                    _ = await flushPendingLANWritesIfPossible()
+                }
             }
         }
     }
@@ -391,6 +528,10 @@ final class AppState: ObservableObject {
     }
 
     func openImportSheet(targetBook: BookDetail? = nil) {
+        guard canWriteToServer else {
+            CopyFeedbackCenter.shared.showNotice("当前为外网只读模式，请在连接局域网后上传或编辑书籍")
+            return
+        }
         importTargetBook = targetBook
         hasPendingExternalImportPrompt = false
         activeModalSheet = .importBook
@@ -536,6 +677,13 @@ final class AppState: ObservableObject {
 
         if !isAuthenticated {
             CopyFeedbackCenter.shared.showNotice("已接收 \(pendingImportFiles.count) 个文件，请先连接服务器")
+            return
+        }
+
+        if !routeManager.activeRoute.isLAN {
+            hasPendingExternalImportPrompt = false
+            CopyFeedbackCenter.shared.showNotice("当前为外网只读模式，请回到局域网后再上传书籍")
+            clearStagedImportFiles()
             return
         }
 

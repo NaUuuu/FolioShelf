@@ -108,6 +108,7 @@ struct RootContainerView: View {
                 appState.scanDocumentsInbox()
                 appState.presentPendingImportIfReady()
                 Task {
+                    _ = await appState.flushPendingLANWritesIfPossible()
                     _ = await appState.syncBookshelfUpdatesIfNeeded(force: false)
                     _ = await appState.runAutomaticStorageMaintenance(force: false)
                 }

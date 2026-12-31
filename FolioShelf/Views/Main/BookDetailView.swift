@@ -147,7 +147,7 @@ struct BookDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar {
-            if detail != nil {
+            if detail != nil && appState.canWriteToServer {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         FolioHaptics.light()
@@ -1083,7 +1083,11 @@ struct BookDetailView: View {
                 tags: detail?.tags.map(\.name) ?? []
             )
             FolioHaptics.success()
-            showToast(newStatus == .finished ? "已设为「已读」（已永久锁定）" : "已设为「\(newStatus.title)」")
+            if appState.canWriteToServer {
+                showToast(newStatus == .finished ? "已设为「已读」（已永久锁定）" : "已设为「\(newStatus.title)」")
+            } else {
+                showToast("已设为「\(newStatus.title)」（外网只读，连入局域网后自动写回）")
+            }
         } catch {
             currentReadStatus = previous
             FolioHaptics.error()

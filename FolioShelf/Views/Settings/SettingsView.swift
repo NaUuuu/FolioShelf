@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
@@ -20,20 +21,28 @@ struct SettingsView: View {
     @State private var tempCacheBytes: Int64 = 0
     @State private var cacheCleanedText: String? = nil
 
-    // Export share sheet item (folder/file pickers use direct UIKit NativeDocumentPickerPresenter to avoid nested SwiftUI .sheet issues)
-    private struct ExportedBackupItem: Identifiable {
-        let id = UUID()
-        let url: URL
+    // Single unified modal sheet enum for WebDAV setup/restore or JSON share export
+    private enum ActiveSheet: Identifiable {
+        case webdavBind
+        case webdavRestore
+        case exportFile(URL)
+
+        var id: String {
+            switch self {
+            case .webdavBind: return "webdavBind"
+            case .webdavRestore: return "webdavRestore"
+            case .exportFile(let url): return "export:\(url.lastPathComponent)"
+            }
+        }
     }
 
-    @State private var exportedBackupItem: ExportedBackupItem? = nil
-    @State private var isBindingFolder: Bool = false
-    @State private var showRestoreSourceDialog: Bool = false
+    @State private var activeSheet: ActiveSheet? = nil
     @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
-    @State private var pendingRestoreFolder: URL? = nil
+    @State private var pendingRestoreWebDAV: (config: WebDAVBackupConfig, password: String)? = nil
     @State private var showRestoreConfirm: Bool = false
     @State private var backupNotice: String? = nil
     @State private var backupNoticeIsError: Bool = false
+    @State private var isFlushingLANQueue: Bool = false
 
     @AppStorage("folioshelf.discover.count.v2") private var discoverCount: Int = 4
     @AppStorage("folioshelf.category.randomPickCount") private var categoryRandomPickCount: Int = 5
@@ -54,6 +63,40 @@ struct SettingsView: View {
                         Text(routeManager.activeRoute.badgeText)
                             .fontWeight(.semibold)
                             .foregroundStyle(routeManager.activeRoute.isLAN ? .green : (routeManager.activeRoute.isConnected ? .blue : .red))
+                    }
+
+                    if routeManager.activeRoute.isWAN {
+                        Label("外网只读模式：浏览与下载不受影响，编辑功能已禁用；阅读状态变更已暂存本地，连入局域网后自动写回书库。", systemImage: "lock.shield")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if !appState.pendingLANReadStatusSyncs.isEmpty {
+                        HStack {
+                            Label("待回写局域网的阅读状态", systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            Text("\(appState.pendingLANReadStatusSyncs.count) 条")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        if routeManager.activeRoute.isLAN {
+                            Button {
+                                Task {
+                                    isFlushingLANQueue = true
+                                    _ = await appState.flushPendingLANWritesIfPossible()
+                                    isFlushingLANQueue = false
+                                }
+                            } label: {
+                                HStack {
+                                    Label("立即同步至局域网书库", systemImage: "arrow.up.circle")
+                                    Spacer()
+                                    if isFlushingLANQueue {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(isFlushingLANQueue)
+                        }
                     }
 
                     if let activeURL = routeManager.activeRoute.url {
@@ -99,15 +142,15 @@ struct SettingsView: View {
                     }
                 }
 
-                // MARK: - iCloud Auto-Backup & New-Device Restore
+                // MARK: - WebDAV Automatic Cloud Backup & New-Device Restore
                 Section {
-                    if let folderName = backupManager.boundFolderName, backupManager.hasBoundFolder {
+                    if backupManager.isWebDAVConfigured {
                         HStack {
-                            Label("iCloud 备份目录", systemImage: "icloud.fill")
+                            Label("WebDAV 云备份", systemImage: "externaldrive.fill.badge.icloud")
                                 .foregroundStyle(.blue)
                             Spacer()
-                            Text(folderName)
-                                .font(.subheadline.weight(.medium))
+                            Text(backupManager.webdavConfig.displayHostLabel)
+                                .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -125,48 +168,48 @@ struct SettingsView: View {
                             }
                         }
 
-                        Toggle("自动同步备份至 iCloud", isOn: $backupManager.isAutoBackupEnabled)
+                        Toggle("自动同步备份至 WebDAV", isOn: $backupManager.isAutoBackupEnabled)
                             .tint(FolioTheme.accent)
 
                         Button {
                             FolioHaptics.light()
                             Task { await triggerManualBackup() }
                         } label: {
-                            Label("立即备份到 iCloud", systemImage: "icloud.and.arrow.up")
+                            Label("立即备份到 WebDAV", systemImage: "arrow.up.to.line.circle")
                         }
                         .disabled(backupManager.isBackingUp)
 
                         Button {
-                            FolioHaptics.light()
-                            presentBindFolderPicker()
+                            copyRecoveryCode()
                         } label: {
-                            Label("更换 iCloud 备份文件夹", systemImage: "folder.badge.gearshape")
+                            Label("复制一键换机配置码", systemImage: "key.horizontal")
                         }
-                        .disabled(isBindingFolder || backupManager.isBackingUp)
+
+                        Button {
+                            FolioHaptics.light()
+                            activeSheet = .webdavBind
+                        } label: {
+                            Label("修改 WebDAV 配置", systemImage: "slider.horizontal.3")
+                        }
                     } else {
                         Button {
                             FolioHaptics.light()
-                            presentBindFolderPicker()
+                            activeSheet = .webdavBind
                         } label: {
                             HStack(spacing: 10) {
-                                if isBindingFolder || backupManager.isBackingUp {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "icloud.and.arrow.up.fill")
-                                        .foregroundStyle(.blue)
-                                }
+                                Image(systemName: "externaldrive.badge.icloud")
+                                    .foregroundStyle(.blue)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(isBindingFolder ? "正在绑定并写入首次备份…" : "绑定 iCloud 云盘文件夹开启自动备份")
+                                    Text("配置 WebDAV 开启全自动云备份")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
-                                    Text("自动保存账号密码、服务器地址、全部阅读进度/书签/划线、自定义字体与书架清单")
+                                    Text("支持 OpenList / 坚果云 / NAS 等标准 WebDAV，100% 兼容侧载，自动备份账号、进度、书签、划线、字体与书架清单")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
                             }
                             .padding(.vertical, 2)
                         }
-                        .disabled(isBindingFolder || backupManager.isBackingUp)
                     }
 
                     if let restoreProgress = backupManager.shelfRestoreProgressText {
@@ -181,9 +224,9 @@ struct SettingsView: View {
 
                     Button {
                         FolioHaptics.light()
-                        showRestoreSourceDialog = true
+                        activeSheet = .webdavRestore
                     } label: {
-                        Label("从 iCloud 备份恢复全部数据", systemImage: "icloud.and.arrow.down")
+                        Label("从 WebDAV 云备份恢复", systemImage: "arrow.down.circle")
                     }
 
                     Button {
@@ -193,20 +236,29 @@ struct SettingsView: View {
                         Label("导出独立备份文件 (.json)", systemImage: "square.and.arrow.up")
                     }
 
+                    Button {
+                        FolioHaptics.light()
+                        NativeDocumentPickerPresenter.presentSingleJSONFile { picked in
+                            Task { await inspectLocalJSONRestore(picked) }
+                        }
+                    } label: {
+                        Label("从本地 / 云盘 .json 文件恢复", systemImage: "doc.badge.arrow.up")
+                    }
+
                     if let notice = backupNotice ?? backupManager.lastErrorMessage {
                         Text(notice)
                             .font(.caption)
                             .foregroundStyle(backupNoticeIsError ? .red : .green)
                     }
                 } header: {
-                    Text("iCloud 自动备份与换机恢复")
+                    Text("WebDAV 自动云备份与换机恢复")
                 } footer: {
-                    Text("仅备份轻量核心数据与配置（不含大体积电子书原件，约数 KB~数 MB），换新机或重装侧载 App 时在欢迎页即可一键恢复开箱即用。")
+                    Text("仅同步轻量核心数据与配置（不含大体积电子书原件，约数 KB~数 MB），同时本机「文件 → 我的 iPhone → FolioShelf」自动保存一份镜像。换新机或重装侧载 App 时在欢迎页粘贴配置码即可开箱即用。")
                 }
 
                 Section("服务器与账号配置") {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("局域网地址（优先）")
+                        Text("局域网地址（优先 · 主库可编辑）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextField("http://192.168.1.100:8083", text: $lanURL)
@@ -216,7 +268,7 @@ struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("外网地址（自动回退）")
+                        Text("外网地址（自动回退 · 纯只读浏览下载）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextField("https://books.example.com", text: $wanURL)
@@ -355,28 +407,43 @@ struct SettingsView: View {
                         .fontWeight(.semibold)
                 }
             }
-            .confirmationDialog("选择恢复方式", isPresented: $showRestoreSourceDialog, titleVisibility: .visible) {
-                Button("选择 iCloud 备份文件夹（推荐）") {
-                    presentRestorePicker(contentTypes: [.folder])
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .webdavBind:
+                    WebDAVBackupSheet(
+                        mode: .bind,
+                        onRestoredPayload: nil,
+                        onBoundSuccess: { msg in
+                            backupNoticeIsError = false
+                            backupNotice = msg
+                        }
+                    )
+                    .environmentObject(appState)
+                    .environmentObject(backupManager)
+                case .webdavRestore:
+                    WebDAVBackupSheet(
+                        mode: .restore,
+                        onRestoredPayload: { payload, cfg, pwd in
+                            pendingRestorePayload = payload
+                            pendingRestoreWebDAV = (cfg, pwd)
+                            showRestoreConfirm = true
+                        },
+                        onBoundSuccess: nil
+                    )
+                    .environmentObject(appState)
+                    .environmentObject(backupManager)
+                case .exportFile(let url):
+                    ShareSheet(activityItems: [url])
+                        .presentationDetents([.medium, .large])
                 }
-                Button("选择独立备份文件 (.json)") {
-                    presentRestorePicker(contentTypes: [.json])
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("选择备份文件夹可同时恢复自定义字体并自动重新绑定 iCloud 自动备份。")
-            }
-            .sheet(item: $exportedBackupItem) { item in
-                ShareSheet(activityItems: [item.url])
-                    .presentationDetents([.medium, .large])
             }
             .alert("确认覆盖恢复全部数据？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
                 Button("取消", role: .cancel) {
                     pendingRestorePayload = nil
-                    pendingRestoreFolder = nil
+                    pendingRestoreWebDAV = nil
                 }
                 Button("确认恢复") {
-                    Task { await executeRestore(payload: payload, folder: pendingRestoreFolder) }
+                    Task { await executeRestore(payload: payload, webdavSource: pendingRestoreWebDAV) }
                 }
             } message: { payload in
                 let df = DateFormatter()
@@ -420,43 +487,12 @@ struct SettingsView: View {
         refreshTempCacheSize()
     }
 
-    private func presentBindFolderPicker() {
-        NativeDocumentPickerPresenter.present(
-            contentTypes: [.folder],
-            onPicked: { picked in
-                Task { await bindFolder(picked) }
-            }
-        )
-    }
-
-    private func presentRestorePicker(contentTypes: [UTType]) {
-        NativeDocumentPickerPresenter.present(
-            contentTypes: contentTypes,
-            onPicked: { picked in
-                Task { await inspectRestore(picked) }
-            }
-        )
-    }
-
-    private func bindFolder(_ folderURL: URL) async {
-        isBindingFolder = true
+    private func copyRecoveryCode() {
+        guard let code = backupManager.generateCurrentRecoveryCode() else { return }
+        UIPasteboard.general.string = code
+        FolioHaptics.success()
         backupNoticeIsError = false
-        let name = folderURL.lastPathComponent.isEmpty ? "iCloud 云盘" : folderURL.lastPathComponent
-        backupNotice = "正在绑定「\(name)」并写入首次备份…"
-        defer { isBindingFolder = false }
-
-        do {
-            try await backupManager.bindBackupFolder(folderURL, appState: appState)
-            FolioHaptics.success()
-            backupNoticeIsError = false
-            let msg = "已绑定「\(backupManager.boundFolderName ?? name)」并完成首次备份（\(backupManager.formattedLastBackupSize)）"
-            backupNotice = msg
-            CopyFeedbackCenter.shared.showNotice(msg)
-        } catch {
-            FolioHaptics.error()
-            backupNoticeIsError = true
-            backupNotice = "绑定失败：\(error.localizedDescription)"
-        }
+        backupNotice = "已复制一键换机配置码（包含 WebDAV 地址与密码，请妥善保存到备忘录或密码管理器）"
     }
 
     private func triggerManualBackup() async {
@@ -465,7 +501,7 @@ struct SettingsView: View {
             try await backupManager.performBackupNow(appState: appState)
             FolioHaptics.success()
             backupNoticeIsError = false
-            backupNotice = "已同步最新备份到 iCloud（\(backupManager.formattedLastBackupSize)）"
+            backupNotice = "已同步最新备份到 WebDAV（\(backupManager.formattedLastBackupSize)）"
         } catch {
             FolioHaptics.error()
             backupNoticeIsError = true
@@ -476,7 +512,7 @@ struct SettingsView: View {
     private func exportBackupNow() {
         do {
             let url = try backupManager.exportStandaloneBackupFile(appState: appState)
-            exportedBackupItem = ExportedBackupItem(url: url)
+            activeSheet = .exportFile(url)
         } catch {
             FolioHaptics.error()
             backupNoticeIsError = true
@@ -484,12 +520,12 @@ struct SettingsView: View {
         }
     }
 
-    private func inspectRestore(_ pickedURL: URL) async {
+    private func inspectLocalJSONRestore(_ pickedURL: URL) async {
         backupNotice = nil
         do {
-            let (payload, folder) = try await backupManager.inspectBackup(at: pickedURL)
+            let payload = try await backupManager.inspectLocalJSONBackup(at: pickedURL)
             pendingRestorePayload = payload
-            pendingRestoreFolder = folder
+            pendingRestoreWebDAV = nil
             showRestoreConfirm = true
         } catch {
             FolioHaptics.error()
@@ -498,15 +534,18 @@ struct SettingsView: View {
         }
     }
 
-    private func executeRestore(payload: FolioShelfBackupPayload, folder: URL?) async {
+    private func executeRestore(
+        payload: FolioShelfBackupPayload,
+        webdavSource: (config: WebDAVBackupConfig, password: String)?
+    ) async {
         let summary = await backupManager.restore(
             payload: payload,
-            sourceFolder: folder,
+            webdavSource: webdavSource,
             appState: appState,
             autoDownloadShelfBooks: true
         )
         pendingRestorePayload = nil
-        pendingRestoreFolder = nil
+        pendingRestoreWebDAV = nil
 
         lanURL = appState.config.lanURLString
         wanURL = appState.config.wanURLString
