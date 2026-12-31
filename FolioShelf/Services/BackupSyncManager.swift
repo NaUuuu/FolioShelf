@@ -144,12 +144,22 @@ final class BackupSyncManager: ObservableObject {
             if accessed { folderURL.stopAccessingSecurityScopedResource() }
         }
 
-        // On iOS, full bookmarkData (options: []) preserves security-scoped access for iCloud Drive FileProvider folders.
-        let bookmark = try folderURL.bookmarkData(
+        // On iOS, full bookmarkData (options: []) preserves security-scoped access for iCloud Drive FileProvider folders;
+        // fall back to .minimalBookmark if a provider prefers minimal bookmarks.
+        let bookmark: Data
+        if let full = try? folderURL.bookmarkData(
             options: [],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
-        )
+        ) {
+            bookmark = full
+        } else {
+            bookmark = try folderURL.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        }
         UserDefaults.standard.set(bookmark, forKey: Self.bookmarkKey)
         let name = folderURL.lastPathComponent.isEmpty ? "iCloud 云盘" : folderURL.lastPathComponent
         UserDefaults.standard.set(name, forKey: Self.folderNameKey)
@@ -231,7 +241,7 @@ final class BackupSyncManager: ObservableObject {
             var coordErr: NSError?
             var innerErr: Error?
             let coordinator = NSFileCoordinator(filePresenter: nil)
-            coordinator.coordinate(writingItemAt: targetFile, options: .forReplacing, error: &coordErr) { writeURL in
+            coordinator.coordinate(writingItemAt: targetFile, options: [], error: &coordErr) { writeURL in
                 do {
                     try jsonData.write(to: writeURL, options: .atomic)
                 } catch {
@@ -536,45 +546,96 @@ final class BackupSyncManager: ObservableObject {
     }
 }
 
-// MARK: - Reliable Native UIKit Document/Folder Picker (Avoids SwiftUI .fileImporter inside .sheet bugs)
+// MARK: - Direct UIKit Document/Folder Picker Presenter (Avoids SwiftUI nested-.sheet / .fileImporter drops)
 
-struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
-    let contentTypes: [UTType]
-    let onPicked: (URL) -> Void
-    let onCancel: () -> Void
+@MainActor
+final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    private static var activePresenter: NativeDocumentPickerPresenter?
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPicked: onPicked, onCancel: onCancel)
+    private let onPicked: (URL) -> Void
+    private let onCancel: () -> Void
+    private var didFinish: Bool = false
+
+    private init(onPicked: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+        self.onPicked = onPicked
+        self.onCancel = onCancel
     }
 
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
+    static func present(
+        contentTypes: [UTType],
+        onPicked: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void = {}
+    ) {
+        let presenter = NativeDocumentPickerPresenter(onPicked: onPicked, onCancel: onCancel)
+        activePresenter = presenter
+        presenter.presentWhenReady(contentTypes: contentTypes, retriesRemaining: 2)
     }
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPicked: (URL) -> Void
-        let onCancel: () -> Void
-
-        init(onPicked: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
-            self.onPicked = onPicked
-            self.onCancel = onCancel
+    private func presentWhenReady(contentTypes: [UTType], retriesRemaining: Int) {
+        guard let topVC = Self.topMostViewController() else {
+            finishWithCancel()
+            return
         }
 
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let url = urls.first {
-                onPicked(url)
-            } else {
-                onCancel()
+        // If a SwiftUI confirmationDialog / alert is mid-dismissal, wait briefly before presenting.
+        if (topVC is UIAlertController || topVC.isBeingDismissed) && retriesRemaining > 0 {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                self?.presentWhenReady(contentTypes: contentTypes, retriesRemaining: retriesRemaining - 1)
             }
+            return
         }
 
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onCancel()
+        // Using init(forOpeningContentTypes:) without asCopy:true is Apple's recommended API for UTType.folder
+        // and in-place security-scoped iCloud Drive access.
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+        topVC.present(picker, animated: true)
+    }
+
+    private static func topMostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        guard var top = keyWindow?.rootViewController else { return nil }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
         }
+        return top
+    }
+
+    private func finishWithPick(_ url: URL) {
+        guard !didFinish else { return }
+        didFinish = true
+        let callback = onPicked
+        Self.activePresenter = nil
+        callback(url)
+    }
+
+    private func finishWithCancel() {
+        guard !didFinish else { return }
+        didFinish = true
+        let callback = onCancel
+        Self.activePresenter = nil
+        callback()
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if let picked = urls.first {
+            finishWithPick(picked)
+        } else {
+            finishWithCancel()
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finishWithCancel()
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        finishWithCancel()
     }
 }

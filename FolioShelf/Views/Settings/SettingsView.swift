@@ -20,24 +20,14 @@ struct SettingsView: View {
     @State private var tempCacheBytes: Int64 = 0
     @State private var cacheCleanedText: String? = nil
 
-    // iCloud Auto-Backup & Restore UI state (single unified .sheet(item:) prevents iOS stacked-sheet / fileImporter drops!)
-    private enum SettingsModalSheet: Identifiable {
-        case bindFolder
-        case restoreFolder
-        case restoreJSON
-        case exportFile(URL)
-
-        var id: String {
-            switch self {
-            case .bindFolder: return "bindFolder"
-            case .restoreFolder: return "restoreFolder"
-            case .restoreJSON: return "restoreJSON"
-            case .exportFile(let url): return "export:\(url.lastPathComponent)"
-            }
-        }
+    // Export share sheet item (folder/file pickers use direct UIKit NativeDocumentPickerPresenter to avoid nested SwiftUI .sheet issues)
+    private struct ExportedBackupItem: Identifiable {
+        let id = UUID()
+        let url: URL
     }
 
-    @State private var activeModal: SettingsModalSheet? = nil
+    @State private var exportedBackupItem: ExportedBackupItem? = nil
+    @State private var isBindingFolder: Bool = false
     @State private var showRestoreSourceDialog: Bool = false
     @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
     @State private var pendingRestoreFolder: URL? = nil
@@ -148,20 +138,25 @@ struct SettingsView: View {
 
                         Button {
                             FolioHaptics.light()
-                            activeModal = .bindFolder
+                            presentBindFolderPicker()
                         } label: {
                             Label("更换 iCloud 备份文件夹", systemImage: "folder.badge.gearshape")
                         }
+                        .disabled(isBindingFolder || backupManager.isBackingUp)
                     } else {
                         Button {
                             FolioHaptics.light()
-                            activeModal = .bindFolder
+                            presentBindFolderPicker()
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: "icloud.and.arrow.up.fill")
-                                    .foregroundStyle(.blue)
+                                if isBindingFolder || backupManager.isBackingUp {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "icloud.and.arrow.up.fill")
+                                        .foregroundStyle(.blue)
+                                }
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("绑定 iCloud 云盘文件夹开启自动备份")
+                                    Text(isBindingFolder ? "正在绑定并写入首次备份…" : "绑定 iCloud 云盘文件夹开启自动备份")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                     Text("自动保存账号密码、服务器地址、全部阅读进度/书签/划线、自定义字体与书架清单")
@@ -171,6 +166,7 @@ struct SettingsView: View {
                             }
                             .padding(.vertical, 2)
                         }
+                        .disabled(isBindingFolder || backupManager.isBackingUp)
                     }
 
                     if let restoreProgress = backupManager.shelfRestoreProgressText {
@@ -361,57 +357,18 @@ struct SettingsView: View {
             }
             .confirmationDialog("选择恢复方式", isPresented: $showRestoreSourceDialog, titleVisibility: .visible) {
                 Button("选择 iCloud 备份文件夹（推荐）") {
-                    activeModal = .restoreFolder
+                    presentRestorePicker(contentTypes: [.folder])
                 }
                 Button("选择独立备份文件 (.json)") {
-                    activeModal = .restoreJSON
+                    presentRestorePicker(contentTypes: [.json])
                 }
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("选择备份文件夹可同时恢复自定义字体并自动重新绑定 iCloud 自动备份。")
             }
-            .sheet(item: $activeModal) { modal in
-                switch modal {
-                case .bindFolder:
-                    NativeDocumentPickerSheet(
-                        contentTypes: [.folder],
-                        onPicked: { picked in
-                            activeModal = nil
-                            Task { await bindFolder(picked) }
-                        },
-                        onCancel: {
-                            activeModal = nil
-                        }
-                    )
-                    .ignoresSafeArea()
-                case .restoreFolder:
-                    NativeDocumentPickerSheet(
-                        contentTypes: [.folder],
-                        onPicked: { picked in
-                            activeModal = nil
-                            Task { await inspectRestore(picked) }
-                        },
-                        onCancel: {
-                            activeModal = nil
-                        }
-                    )
-                    .ignoresSafeArea()
-                case .restoreJSON:
-                    NativeDocumentPickerSheet(
-                        contentTypes: [.json],
-                        onPicked: { picked in
-                            activeModal = nil
-                            Task { await inspectRestore(picked) }
-                        },
-                        onCancel: {
-                            activeModal = nil
-                        }
-                    )
-                    .ignoresSafeArea()
-                case .exportFile(let url):
-                    ShareSheet(activityItems: [url])
-                        .presentationDetents([.medium, .large])
-                }
+            .sheet(item: $exportedBackupItem) { item in
+                ShareSheet(activityItems: [item.url])
+                    .presentationDetents([.medium, .large])
             }
             .alert("确认覆盖恢复全部数据？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
                 Button("取消", role: .cancel) {
@@ -463,13 +420,36 @@ struct SettingsView: View {
         refreshTempCacheSize()
     }
 
+    private func presentBindFolderPicker() {
+        NativeDocumentPickerPresenter.present(
+            contentTypes: [.folder],
+            onPicked: { picked in
+                Task { await bindFolder(picked) }
+            }
+        )
+    }
+
+    private func presentRestorePicker(contentTypes: [UTType]) {
+        NativeDocumentPickerPresenter.present(
+            contentTypes: contentTypes,
+            onPicked: { picked in
+                Task { await inspectRestore(picked) }
+            }
+        )
+    }
+
     private func bindFolder(_ folderURL: URL) async {
-        backupNotice = nil
+        isBindingFolder = true
+        backupNoticeIsError = false
+        let name = folderURL.lastPathComponent.isEmpty ? "iCloud 云盘" : folderURL.lastPathComponent
+        backupNotice = "正在绑定「\(name)」并写入首次备份…"
+        defer { isBindingFolder = false }
+
         do {
             try await backupManager.bindBackupFolder(folderURL, appState: appState)
             FolioHaptics.success()
             backupNoticeIsError = false
-            let msg = "已绑定「\(backupManager.boundFolderName ?? "iCloud")」并完成首次备份（\(backupManager.formattedLastBackupSize)）"
+            let msg = "已绑定「\(backupManager.boundFolderName ?? name)」并完成首次备份（\(backupManager.formattedLastBackupSize)）"
             backupNotice = msg
             CopyFeedbackCenter.shared.showNotice(msg)
         } catch {
@@ -496,7 +476,7 @@ struct SettingsView: View {
     private func exportBackupNow() {
         do {
             let url = try backupManager.exportStandaloneBackupFile(appState: appState)
-            activeModal = .exportFile(url)
+            exportedBackupItem = ExportedBackupItem(url: url)
         } catch {
             FolioHaptics.error()
             backupNoticeIsError = true

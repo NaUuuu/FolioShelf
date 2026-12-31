@@ -17,14 +17,7 @@ struct ServerSetupView: View {
     @State private var isConnecting: Bool = false
     @State private var errorMessage: String?
 
-    // First-launch / New-Device iCloud Restore flow
-    private enum RestorePickerKind: String, Identifiable {
-        case folder
-        case jsonFile
-        var id: String { rawValue }
-    }
-
-    @State private var activeRestorePicker: RestorePickerKind? = nil
+    // First-launch / New-Device iCloud Restore flow (uses direct UIKit NativeDocumentPickerPresenter)
     @State private var isRestoringBackup: Bool = false
     @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
     @State private var pendingRestoreFolder: URL? = nil
@@ -76,7 +69,9 @@ struct ServerSetupView: View {
                         Button {
                             FolioHaptics.light()
                             restoreStatusMessage = nil
-                            activeRestorePicker = .folder
+                            NativeDocumentPickerPresenter.present(contentTypes: [.folder]) { picked in
+                                Task { await inspectPickedBackup(picked) }
+                            }
                         } label: {
                             HStack(spacing: 5) {
                                 if isRestoringBackup {
@@ -98,7 +93,9 @@ struct ServerSetupView: View {
                         Button {
                             FolioHaptics.light()
                             restoreStatusMessage = nil
-                            activeRestorePicker = .jsonFile
+                            NativeDocumentPickerPresenter.present(contentTypes: [.json]) { picked in
+                                Task { await inspectPickedBackup(picked) }
+                            }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "doc.text")
@@ -230,19 +227,6 @@ struct ServerSetupView: View {
             .padding(.bottom, 40)
         }
         .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
-        .sheet(item: $activeRestorePicker) { kind in
-            NativeDocumentPickerSheet(
-                contentTypes: kind == .folder ? [.folder] : [.json],
-                onPicked: { picked in
-                    activeRestorePicker = nil
-                    Task { await inspectPickedBackup(picked) }
-                },
-                onCancel: {
-                    activeRestorePicker = nil
-                }
-            )
-            .ignoresSafeArea()
-        }
         .alert("确认从 iCloud 备份恢复？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
             Button("取消", role: .cancel) {
                 pendingRestorePayload = nil
