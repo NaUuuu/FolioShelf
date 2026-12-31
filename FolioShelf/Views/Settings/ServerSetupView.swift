@@ -18,7 +18,13 @@ struct ServerSetupView: View {
     @State private var errorMessage: String?
 
     // First-launch / New-Device iCloud Restore flow
-    @State private var showRestorePicker: Bool = false
+    private enum RestorePickerKind: String, Identifiable {
+        case folder
+        case jsonFile
+        var id: String { rawValue }
+    }
+
+    @State private var activeRestorePicker: RestorePickerKind? = nil
     @State private var isRestoringBackup: Bool = false
     @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
     @State private var pendingRestoreFolder: URL? = nil
@@ -66,29 +72,47 @@ struct ServerSetupView: View {
                             .foregroundStyle(.orange)
                     }
 
-                    Button {
-                        FolioHaptics.light()
-                        restoreStatusMessage = nil
-                        showRestorePicker = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isRestoringBackup {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "folder.badge.gearshape")
+                    HStack(spacing: 10) {
+                        Button {
+                            FolioHaptics.light()
+                            restoreStatusMessage = nil
+                            activeRestorePicker = .folder
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isRestoringBackup {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "folder.fill")
+                                }
+                                Text(isRestoringBackup ? "恢复中…" : "选备份文件夹")
+                                    .font(.caption.weight(.semibold))
                             }
-                            Text(isRestoringBackup ? "正在从 iCloud 恢复…" : "选择 iCloud 备份文件夹 / 备份文件")
-                                .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(Color.blue))
                         }
-                        .foregroundStyle(.blue)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(
-                            Capsule().fill(Color.blue.opacity(0.12))
-                        )
+                        .buttonStyle(.plain)
+                        .disabled(isRestoringBackup || isConnecting)
+
+                        Button {
+                            FolioHaptics.light()
+                            restoreStatusMessage = nil
+                            activeRestorePicker = .jsonFile
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc.text")
+                                Text("选 .json 文件")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.blue)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(Color.blue.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isRestoringBackup || isConnecting)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isRestoringBackup || isConnecting)
                 }
                 .liquidGlassCard(cornerRadius: 24, padding: 16)
                 .padding(.horizontal, 20)
@@ -206,14 +230,18 @@ struct ServerSetupView: View {
             .padding(.bottom, 40)
         }
         .background(FolioTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
-        .fileImporter(
-            isPresented: $showRestorePicker,
-            allowedContentTypes: [.folder, .json],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let picked = urls.first {
-                Task { await inspectPickedBackup(picked) }
-            }
+        .sheet(item: $activeRestorePicker) { kind in
+            NativeDocumentPickerSheet(
+                contentTypes: kind == .folder ? [.folder] : [.json],
+                onPicked: { picked in
+                    activeRestorePicker = nil
+                    Task { await inspectPickedBackup(picked) }
+                },
+                onCancel: {
+                    activeRestorePicker = nil
+                }
+            )
+            .ignoresSafeArea()
         }
         .alert("确认从 iCloud 备份恢复？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
             Button("取消", role: .cancel) {

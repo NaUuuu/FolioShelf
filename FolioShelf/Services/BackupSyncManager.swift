@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Complete Out-of-the-Box Backup Payload
 
@@ -133,13 +135,18 @@ final class BackupSyncManager: ObservableObject {
     // MARK: - Bind / Unbind iCloud Drive Folder
 
     func bindBackupFolder(_ folderURL: URL, appState: AppState) async throws {
+        isBackingUp = true
+        lastErrorMessage = nil
+        defer { isBackingUp = false }
+
         let accessed = folderURL.startAccessingSecurityScopedResource()
         defer {
             if accessed { folderURL.stopAccessingSecurityScopedResource() }
         }
 
+        // On iOS, full bookmarkData (options: []) preserves security-scoped access for iCloud Drive FileProvider folders.
         let bookmark = try folderURL.bookmarkData(
-            options: .minimalBookmark,
+            options: [],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
@@ -148,9 +155,9 @@ final class BackupSyncManager: ObservableObject {
         UserDefaults.standard.set(name, forKey: Self.folderNameKey)
         boundFolderName = name
         isAutoBackupEnabled = true
-        lastErrorMessage = nil
 
-        try await performBackupNow(appState: appState)
+        // Immediately write the initial backup directly using the currently accessed folderURL
+        try await writeBackupPayload(to: folderURL, appState: appState, manageSecurityScope: false)
     }
 
     func unbindBackupFolder() {
@@ -195,6 +202,19 @@ final class BackupSyncManager: ObservableObject {
         lastErrorMessage = nil
         defer { isBackingUp = false }
 
+        try await writeBackupPayload(to: folderURL, appState: appState, manageSecurityScope: true)
+
+        // Refresh bookmark if iOS marked it stale
+        if isStale {
+            let accessed = folderURL.startAccessingSecurityScopedResource()
+            if let refreshed = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                UserDefaults.standard.set(refreshed, forKey: Self.bookmarkKey)
+            }
+            if accessed { folderURL.stopAccessingSecurityScopedResource() }
+        }
+    }
+
+    private func writeBackupPayload(to folderURL: URL, appState: AppState, manageSecurityScope: Bool) async throws {
         let payload = buildPayload(from: appState)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -202,7 +222,7 @@ final class BackupSyncManager: ObservableObject {
 
         // Write JSON + mirror custom fonts off the main thread using NSFileCoordinator for clean iCloud sync
         let writeError: Error? = await Task.detached(priority: .utility) {
-            let accessed = folderURL.startAccessingSecurityScopedResource()
+            let accessed = manageSecurityScope ? folderURL.startAccessingSecurityScopedResource() : false
             defer {
                 if accessed { folderURL.stopAccessingSecurityScopedResource() }
             }
@@ -219,7 +239,10 @@ final class BackupSyncManager: ObservableObject {
                 }
             }
             if let err = innerErr ?? coordErr {
-                return err
+                // Direct fallback write if coordinator reported a transient provider issue
+                if (try? jsonData.write(to: targetFile, options: .atomic)) == nil {
+                    return err
+                }
             }
 
             // Mirror any user-imported CustomFonts into <BackupFolder>/CustomFonts/
@@ -230,15 +253,6 @@ final class BackupSyncManager: ObservableObject {
         if let writeError {
             lastErrorMessage = writeError.localizedDescription
             throw writeError
-        }
-
-        // Refresh bookmark if iOS marked it stale
-        if isStale {
-            let accessed = folderURL.startAccessingSecurityScopedResource()
-            if let refreshed = try? folderURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
-                UserDefaults.standard.set(refreshed, forKey: Self.bookmarkKey)
-            }
-            if accessed { folderURL.stopAccessingSecurityScopedResource() }
         }
 
         let now = Date()
@@ -332,7 +346,7 @@ final class BackupSyncManager: ObservableObject {
 
             // Automatically re-bind the iCloud folder on the new iPhone!
             let accessed = folder.startAccessingSecurityScopedResource()
-            if let bm = try? folder.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            if let bm = try? folder.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
                 defaults.set(bm, forKey: Self.bookmarkKey)
                 let name = folder.lastPathComponent.isEmpty ? "iCloud 云盘" : folder.lastPathComponent
                 defaults.set(name, forKey: Self.folderNameKey)
@@ -519,5 +533,48 @@ final class BackupSyncManager: ObservableObject {
             }
         }
         return count
+    }
+}
+
+// MARK: - Reliable Native UIKit Document/Folder Picker (Avoids SwiftUI .fileImporter inside .sheet bugs)
+
+struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
+    let contentTypes: [UTType]
+    let onPicked: (URL) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPicked: onPicked, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPicked: (URL) -> Void
+        let onCancel: () -> Void
+
+        init(onPicked: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPicked = onPicked
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                onPicked(url)
+            } else {
+                onCancel()
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
     }
 }
