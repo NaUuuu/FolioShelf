@@ -1,12 +1,13 @@
-"""Lightweight built-in LAN WebDAV server for receiving FolioShelf iOS backups directly onto the local PC.
+"""Lightweight built-in LAN Backup Receiver (Unified /_folioshelf_backup/* API + WebDAV) for FolioShelf iOS.
 
-Supports standard WebDAV methods used by FolioShelf (OPTIONS, PROPFIND, MKCOL, GET, HEAD, PUT)
-with HTTP Basic Auth and automatic rolling history snapshots (last 10 versions) on backup updates.
+Saves backups directly to the configured local PC directory (with rolling 10-snapshot _history/)
+using the same username/password as Calibre so FolioShelf needs ZERO extra config on the iPhone.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import socket
 import threading
@@ -16,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional
 from xml.sax.saxutils import escape as xml_escape
+
+BACKUP_FILE = "FolioShelf-Backup.json"
 
 
 def detect_lan_ip() -> str:
@@ -33,7 +36,7 @@ def detect_lan_ip() -> str:
 
 
 class LANBackupWebDAVServer:
-    """Background HTTP/WebDAV receiver writing FolioShelf backups to a local PC directory."""
+    """Background HTTP receiver supporting both FolioShelf's zero-config /_folioshelf_backup/* API and WebDAV."""
 
     def __init__(
         self,
@@ -63,7 +66,6 @@ class LANBackupWebDAVServer:
             protocol_version = "HTTP/1.1"
 
             def log_message(self, format: str, *args) -> None:
-                # Silence noisy stderr access logs; key events are logged explicitly
                 return
 
             def _check_auth(self) -> bool:
@@ -89,10 +91,94 @@ class LANBackupWebDAVServer:
                 self.end_headers()
                 return False
 
+            def _send_bytes(self, code: int, body: bytes, content_type: str = "text/plain; charset=utf-8", head_only: bool = False) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head_only and body:
+                    self.wfile.write(body)
+
+            def _send_json(self, code: int, obj: object) -> None:
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(code, raw, "application/json; charset=utf-8")
+
+            # --- Unified Zero-Config /_folioshelf_backup/* API ---
+            def _handle_unified_backup(self, method: str) -> None:
+                if not self._check_auth():
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
+                sub = urllib.parse.unquote(parsed.path)[len("/_folioshelf_backup"):].strip("/")
+                base = owner.backup_dir.resolve()
+                base.mkdir(parents=True, exist_ok=True)
+
+                if sub == "latest":
+                    target = base / BACKUP_FILE
+                    if method in ("GET", "HEAD"):
+                        if not target.is_file():
+                            self._send_json(404, {"error": "backup_not_found"})
+                            return
+                        data = target.read_bytes()
+                        self._send_bytes(200, data, "application/json; charset=utf-8", head_only=(method == "HEAD"))
+                        return
+                    if method == "PUT":
+                        length = int(self.headers.get("Content-Length") or "0")
+                        if length <= 0 or length > 50 * 1024 * 1024:
+                            self._send_json(400, {"error": "invalid_size"})
+                            return
+                        data = self.rfile.read(length)
+                        with owner._write_lock:
+                            old_hash = hashlib.md5(target.read_bytes()).hexdigest() if target.is_file() else ""
+                            new_hash = hashlib.md5(data).hexdigest()
+                            tmp = target.with_suffix(".json.tmp")
+                            tmp.write_bytes(data)
+                            os.replace(tmp, target)
+                            if new_hash != old_hash:
+                                owner._save_history_snapshot(base, data)
+                        owner._on_log(f"[本机备份] 已同步最新手机备份 ({len(data) / 1024:.1f} KB) -> {target}")
+                        self._send_json(200, {"ok": True, "size": len(data), "target": "local_pc"})
+                        return
+
+                if sub == "fonts" and method == "GET":
+                    fdir = base / "CustomFonts"
+                    fdir.mkdir(parents=True, exist_ok=True)
+                    names = sorted(p.name for p in fdir.iterdir() if p.is_file())
+                    self._send_json(200, {"fonts": names})
+                    return
+
+                if sub.startswith("fonts/"):
+                    fname = Path(sub[len("fonts/"):]).name
+                    if not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
+                        self._send_json(400, {"error": "invalid_font_name"})
+                        return
+                    fdir = base / "CustomFonts"
+                    fdir.mkdir(parents=True, exist_ok=True)
+                    target = fdir / fname
+                    if method == "GET":
+                        if not target.is_file():
+                            self._send_json(404, {"error": "font_not_found"})
+                            return
+                        self._send_bytes(200, target.read_bytes(), "application/octet-stream")
+                        return
+                    if method == "PUT":
+                        length = int(self.headers.get("Content-Length") or "0")
+                        if length <= 0 or length > 80 * 1024 * 1024:
+                            self._send_json(400, {"error": "invalid_font_size"})
+                            return
+                        data = self.rfile.read(length)
+                        tmp = target.with_name(fname + ".tmp")
+                        tmp.write_bytes(data)
+                        os.replace(tmp, target)
+                        owner._on_log(f"[本机备份] 已同步自定义字体: {fname} ({len(data) / 1024 / 1024:.2f} MB)")
+                        self._send_json(200, {"ok": True, "font": fname, "size": len(data)})
+                        return
+
+                self._send_json(404, {"error": "not_found"})
+
+            # --- Legacy WebDAV compatibility ---
             def _resolve_target(self) -> Optional[Path]:
                 parsed = urllib.parse.urlsplit(self.path)
                 rel = urllib.parse.unquote(parsed.path).lstrip("/")
-                # Strip optional leading /dav/ prefix so both http://ip:port/dav and http://ip:port work
                 if rel == "dav":
                     rel = ""
                 elif rel.startswith("dav/"):
@@ -104,14 +190,6 @@ class LANBackupWebDAVServer:
                 if target != base and base not in target.parents:
                     return None
                 return target
-
-            def _send_bytes(self, code: int, body: bytes, content_type: str = "text/plain; charset=utf-8") -> None:
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                if body:
-                    self.wfile.write(body)
 
             def do_OPTIONS(self) -> None:
                 if not self._check_auth():
@@ -173,6 +251,9 @@ class LANBackupWebDAVServer:
                 self._send_bytes(207, xml_body, "application/xml; charset=utf-8")
 
             def do_HEAD(self) -> None:
+                if self.path.startswith("/_folioshelf_backup"):
+                    self._handle_unified_backup("HEAD")
+                    return
                 if not self._check_auth():
                     return
                 target = self._resolve_target()
@@ -184,6 +265,9 @@ class LANBackupWebDAVServer:
                 self.end_headers()
 
             def do_GET(self) -> None:
+                if self.path.startswith("/_folioshelf_backup"):
+                    self._handle_unified_backup("GET")
+                    return
                 if not self._check_auth():
                     return
                 target = self._resolve_target()
@@ -195,6 +279,9 @@ class LANBackupWebDAVServer:
                 self._send_bytes(200, data, ctype)
 
             def do_PUT(self) -> None:
+                if self.path.startswith("/_folioshelf_backup"):
+                    self._handle_unified_backup("PUT")
+                    return
                 if not self._check_auth():
                     return
                 target = self._resolve_target()
@@ -212,13 +299,10 @@ class LANBackupWebDAVServer:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     old_hash = hashlib.md5(target.read_bytes()).hexdigest() if existed and target.is_file() else ""
                     new_hash = hashlib.md5(data).hexdigest()
-
                     tmp = target.with_name(target.name + ".tmp")
                     tmp.write_bytes(data)
                     os.replace(tmp, target)
-
-                    # Keep rolling history snapshots for FolioShelf-Backup.json whenever content changes
-                    if target.name == "FolioShelf-Backup.json" and new_hash != old_hash:
+                    if target.name == BACKUP_FILE and new_hash != old_hash:
                         owner._save_history_snapshot(target.parent, data)
 
                 owner._on_log(
@@ -229,10 +313,10 @@ class LANBackupWebDAVServer:
         srv = ThreadingHTTPServer(("0.0.0.0", int(self.port)), Handler)
         srv.daemon_threads = True
         self._server = srv
-        self._thread = threading.Thread(target=srv.serve_forever, name="LANBackupWebDAV", daemon=True)
+        self._thread = threading.Thread(target=srv.serve_forever, name="LANBackupReceiver", daemon=True)
         self._thread.start()
         lan_ip = detect_lan_ip()
-        self._on_log(f"[本机备份] 局域网 WebDAV 接收服务已启动: http://{lan_ip}:{self.port}/dav -> {self.backup_dir}")
+        self._on_log(f"[本机备份] 自动备份接收服务已启动: http://{lan_ip}:{self.port} -> {self.backup_dir}")
 
     def _save_history_snapshot(self, parent_dir: Path, data: bytes) -> None:
         hist_dir = parent_dir / "_history"
@@ -240,7 +324,6 @@ class LANBackupWebDAVServer:
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         snap = hist_dir / f"FolioShelf-Backup-{ts}.json"
         snap.write_bytes(data)
-        # Keep only most recent max_history snapshots
         snaps = sorted(hist_dir.glob("FolioShelf-Backup-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in snaps[self.max_history :]:
             try:

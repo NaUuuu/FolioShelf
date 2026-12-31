@@ -51,6 +51,10 @@ final class AppState: ObservableObject {
     private var lastBookshelfSyncAt: Date? = nil
     private var syncingBookIds: Set<Int> = []
 
+    // Zero-config new-device auto-restore offer (shown automatically on fresh install right after login!)
+    @Published var pendingAutoRestoreOffer: AvailableBackupOffer? = nil
+    private var didCheckFreshInstallBackup: Bool = false
+
     let routeManager: NetworkRouteManager
     let api: CalibreAPIClient
     let recommendationEngine: RecommendationEngine
@@ -178,7 +182,14 @@ final class AppState: ObservableObject {
         }
     }
 
-    func saveAndConnect(lanURL: String, wanURL: String, username: String, password: String, preference: RoutePreference) async -> String? {
+    func saveAndConnect(
+        lanURL: String,
+        wanURL: String,
+        username: String,
+        password: String,
+        preference: RoutePreference,
+        suppressAutoRestoreCheck: Bool = false
+    ) async -> String? {
         let newConfig = ServerConfig(
             lanURLString: lanURL.trimmingCharacters(in: .whitespacesAndNewlines),
             wanURLString: wanURL.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -210,17 +221,43 @@ final class AppState: ObservableObject {
             isAuthenticated = true
             authErrorMessage = nil
             libraryRefreshToken = UUID()
-            backupManager.scheduleAutoBackup(appState: self, delaySeconds: 1.0)
             presentPendingImportIfReady()
             if routeManager.activeRoute.isLAN {
                 Task { [weak self] in
                     await self?.flushPendingLANWritesIfPossible()
                 }
             }
+            if !suppressAutoRestoreCheck {
+                await checkForFreshInstallCloudRestoreIfNeeded()
+            }
+            // Only schedule auto-backup if we are NOT prompting to overwrite empty state from an existing cloud backup
+            if pendingAutoRestoreOffer == nil && (!analyticsStore.statsByBookId.isEmpty || !downloadStore.records.isEmpty) {
+                backupManager.scheduleAutoBackup(appState: self, delaySeconds: 2.0)
+            }
             return nil
         } catch {
             isAuthenticated = false
             return error.localizedDescription
+        }
+    }
+
+    /// On a fresh install (no local reading records or bookshelf books), automatically checks
+    /// the connected server (123pan / local PC) for an existing backup and offers 1-tap restore!
+    func checkForFreshInstallCloudRestoreIfNeeded() async {
+        guard !didCheckFreshInstallBackup else { return }
+        guard analyticsStore.statsByBookId.isEmpty && downloadStore.records.isEmpty else {
+            didCheckFreshInstallBackup = true
+            return
+        }
+        didCheckFreshInstallBackup = true
+        let password = ServerConfig.loadPassword()
+        if let offer = await backupManager.discoverBackupFromAnyAddress(
+            lanURLString: config.lanURLString,
+            wanURLString: config.wanURLString,
+            username: config.username,
+            password: password
+        ) {
+            pendingAutoRestoreOffer = offer
         }
     }
 

@@ -101,6 +101,37 @@ struct RootContainerView: View {
                 .environmentObject(appState.analyticsStore)
                 .environmentObject(appState.downloadStore)
         }
+        .alert(
+            "发现已有云端备份",
+            isPresented: Binding(
+                get: { appState.pendingAutoRestoreOffer != nil },
+                set: { if !$0 { appState.pendingAutoRestoreOffer = nil } }
+            ),
+            presenting: appState.pendingAutoRestoreOffer
+        ) { offer in
+            Button("作为全新设备使用", role: .cancel) {
+                appState.pendingAutoRestoreOffer = nil
+            }
+            Button("一键恢复全部数据") {
+                appState.pendingAutoRestoreOffer = nil
+                Task {
+                    let summary = await appState.backupManager.restore(
+                        payload: offer.payload,
+                        remoteFontSource: (offer.endpointBaseURL, offer.username, offer.password),
+                        appState: appState,
+                        autoDownloadShelfBooks: true
+                    )
+                    FolioHaptics.success()
+                    let extra = summary.shelfBooksQueuedForDownload > 0 ? "，后台正在恢复 \(summary.shelfBooksQueuedForDownload) 本书架书籍" : ""
+                    CopyFeedbackCenter.shared.showNotice("已恢复 \(summary.readingBooksRestored) 本阅读档案与全部设置\(extra)")
+                }
+            }
+        } message: { offer in
+            let df = DateFormatter()
+            let _ = { df.dateFormat = "yyyy-MM-dd HH:mm" }()
+            let timeStr = df.string(from: offer.payload.createdAt)
+            Text("来源：\(offer.sourceLabel) · 时间：\(timeStr)\n包含：\(offer.payload.readingStats.count) 本阅读档案 · \(offer.payload.totalBookmarksCount) 书签 · \(offer.payload.totalHighlightsCount) 划线 · \(offer.payload.shelfRoster.count) 本书架书籍\n\n点击恢复将自动补全双线路地址、阅读进度、书签划线、自定义字体并在后台下回书架书籍。")
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 appState.routeManager.refreshOnForegroundIfNeeded()

@@ -21,24 +21,16 @@ struct SettingsView: View {
     @State private var tempCacheBytes: Int64 = 0
     @State private var cacheCleanedText: String? = nil
 
-    private enum ActiveSheet: Identifiable {
-        case webdavBind(WebDAVBackupSlot)
-        case webdavRestore
-        case exportFile(URL)
-
-        var id: String {
-            switch self {
-            case .webdavBind(let slot): return "webdavBind:\(slot.rawValue)"
-            case .webdavRestore: return "webdavRestore"
-            case .exportFile(let url): return "export:\(url.lastPathComponent)"
-            }
-        }
+    private struct ExportedBackupFile: Identifiable {
+        let id = UUID()
+        let url: URL
     }
 
-    @State private var activeSheet: ActiveSheet? = nil
-    @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
-    @State private var pendingRestoreSource: BackupSyncManager.WebDAVRestoreSource? = nil
+    @State private var exportedFile: ExportedBackupFile? = nil
+    @State private var pendingRestoreOffer: AvailableBackupOffer? = nil
+    @State private var pendingJSONPayload: FolioShelfBackupPayload? = nil
     @State private var showRestoreConfirm: Bool = false
+    @State private var isCheckingRestore: Bool = false
     @State private var backupNotice: String? = nil
     @State private var backupNoticeIsError: Bool = false
     @State private var isFlushingLANQueue: Bool = false
@@ -65,7 +57,7 @@ struct SettingsView: View {
                     }
 
                     if routeManager.activeRoute.isWAN {
-                        Label("外网只读模式：浏览与下载不受影响，编辑已禁用；阅读状态变更已暂存，连入局域网后自动写回。自动备份仅同步至云端 123 盘。", systemImage: "lock.shield")
+                        Label("外网只读模式：浏览与下载不受影响，编辑已禁用；阅读状态变更已暂存，连入局域网后自动写回。自动备份仅同步至 123 盘。", systemImage: "lock.shield")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -141,104 +133,76 @@ struct SettingsView: View {
                     }
                 }
 
-                // MARK: - Dual WebDAV Automatic Backup (Cloud 123pan + LAN Local PC)
+                // MARK: - Zero-Config Auto Dual Backup (Auto-Derived From Server Config!)
                 Section {
-                    // Slot 1: Cloud 123pan (LAN + WAN always active)
+                    Toggle("自动备份（无需单独配置）", isOn: $backupManager.isAutoBackupEnabled)
+                        .tint(FolioTheme.accent)
+
+                    HStack {
+                        Label("云端 123 盘（局域网+外网）", systemImage: "icloud.fill")
+                            .foregroundStyle(.blue)
+                        Spacer()
+                        if appState.config.normalizedWANURL == nil {
+                            Text("需填外网地址")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            let sizePart = backupManager.formattedLastBackupSize.isEmpty ? "" : " · \(backupManager.formattedLastBackupSize)"
+                            Text("\(backupManager.formattedRelativeTime(backupManager.lastCloudBackupAt))\(sizePart)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack {
+                        Label("本地电脑（仅局域网双写）", systemImage: "desktopcomputer")
+                            .foregroundStyle(routeManager.activeRoute.isLAN ? .green : .secondary)
+                        Spacer()
+                        if appState.config.normalizedLANURL == nil {
+                            Text("需填局域网地址")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if routeManager.activeRoute.isWAN {
+                            Text("外网已自动跳过")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(backupManager.formattedRelativeTime(backupManager.lastLANBackupAt))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Button {
                         FolioHaptics.light()
-                        activeSheet = .webdavBind(.cloud)
+                        Task { await triggerManualBackup() }
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: backupManager.cloudWebDAVConfig.isConfigured ? "icloud.fill" : "icloud.and.arrow.up")
-                                .foregroundStyle(.blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("云端备份（123盘 · 局域网+外网）")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                if backupManager.cloudWebDAVConfig.isConfigured {
-                                    Text("\(backupManager.cloudWebDAVConfig.displayHostLabel) · \(backupManager.formattedRelativeTime(backupManager.lastCloudBackupAt))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                } else {
-                                    Text("点击配置 123 盘 WebDAV（局域网与外网均自动备份）")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                        HStack {
+                            Label(
+                                routeManager.activeRoute.isLAN ? "立即备份（本地电脑 + 123盘）" : "立即备份（123盘）",
+                                systemImage: "arrow.up.to.line.circle"
+                            )
                             Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                            if backupManager.isBackingUp {
+                                ProgressView().controlSize(.small)
+                            }
                         }
-                        .padding(.vertical, 2)
                     }
+                    .disabled(backupManager.isBackingUp)
 
-                    // Slot 2: Local PC (LAN-only dual write; skipped on WAN)
                     Button {
                         FolioHaptics.light()
-                        activeSheet = .webdavBind(.lanPC)
+                        Task { await checkServerRestore() }
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: backupManager.lanWebDAVConfig.isConfigured ? "desktopcomputer" : "macbook.and.iphone")
-                                .foregroundStyle(routeManager.activeRoute.isLAN ? .green : .secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("本地电脑备份（仅局域网双写）")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                if backupManager.lanWebDAVConfig.isConfigured {
-                                    let statusSuffix = routeManager.activeRoute.isWAN
-                                        ? "外网自动跳过"
-                                        : backupManager.formattedRelativeTime(backupManager.lastLANBackupAt)
-                                    Text("\(backupManager.lanWebDAVConfig.displayHostLabel) · \(statusSuffix)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                } else {
-                                    Text("点击绑定电脑端 FolioShelfSync 本机备份服务（保留 10 份历史快照）")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                        HStack {
+                            Label("从云端 / 本地电脑一键恢复", systemImage: "arrow.down.circle")
                             Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(.vertical, 2)
-                    }
-
-                    if backupManager.hasAnyWebDAVConfigured {
-                        Toggle("开启自动双路同步备份", isOn: $backupManager.isAutoBackupEnabled)
-                            .tint(FolioTheme.accent)
-
-                        Button {
-                            FolioHaptics.light()
-                            Task { await triggerManualBackup() }
-                        } label: {
-                            HStack {
-                                Label(
-                                    routeManager.activeRoute.isLAN ? "立即双路备份（本地电脑 + 123盘）" : "立即备份至云端（123盘）",
-                                    systemImage: "arrow.up.to.line.circle"
-                                )
-                                Spacer()
-                                if backupManager.isBackingUp {
-                                    ProgressView().controlSize(.small)
-                                } else if !backupManager.formattedLastBackupSize.isEmpty {
-                                    Text(backupManager.formattedLastBackupSize)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                            if isCheckingRestore {
+                                ProgressView().controlSize(.small)
                             }
                         }
-                        .disabled(backupManager.isBackingUp)
-
-                        Button {
-                            copyRecoveryCode()
-                        } label: {
-                            Label("复制一键换机配置码（含双路配置）", systemImage: "key.horizontal")
-                        }
                     }
+                    .disabled(isCheckingRestore)
 
                     if let restoreProgress = backupManager.shelfRestoreProgressText {
                         HStack(spacing: 8) {
@@ -250,27 +214,28 @@ struct SettingsView: View {
                         }
                     }
 
-                    Button {
-                        FolioHaptics.light()
-                        activeSheet = .webdavRestore
-                    } label: {
-                        Label("从 WebDAV 备份恢复（云端 / 本地电脑）", systemImage: "arrow.down.circle")
-                    }
-
-                    Button {
-                        FolioHaptics.light()
-                        exportBackupNow()
-                    } label: {
-                        Label("导出独立备份文件 (.json)", systemImage: "square.and.arrow.up")
-                    }
-
-                    Button {
-                        FolioHaptics.light()
-                        NativeDocumentPickerPresenter.presentSingleJSONFile { picked in
-                            Task { await inspectLocalJSONRestore(picked) }
+                    HStack(spacing: 16) {
+                        Button {
+                            FolioHaptics.light()
+                            exportBackupNow()
+                        } label: {
+                            Label("导出 .json", systemImage: "square.and.arrow.up")
+                                .font(.caption)
                         }
-                    } label: {
-                        Label("从本地 / 云盘 .json 文件恢复", systemImage: "doc.badge.arrow.up")
+                        .buttonStyle(.borderless)
+
+                        Spacer()
+
+                        Button {
+                            FolioHaptics.light()
+                            NativeDocumentPickerPresenter.presentSingleJSONFile { picked in
+                                Task { await inspectLocalJSONRestore(picked) }
+                            }
+                        } label: {
+                            Label("导入 .json", systemImage: "doc.badge.arrow.up")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
                     }
 
                     if let notice = backupNotice {
@@ -278,18 +243,18 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(backupNoticeIsError ? .red : .green)
                     } else if let cErr = backupManager.lastCloudError {
-                        Text("云端备份异常：\(cErr)")
+                        Text("123 盘备份提示：\(cErr)")
                             .font(.caption)
                             .foregroundStyle(.red)
                     } else if let lErr = backupManager.lastLANError, routeManager.activeRoute.isLAN {
-                        Text("本地电脑备份异常：\(lErr)")
+                        Text("本地电脑备份提示：\(lErr)")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
                 } header: {
-                    Text("双路自动备份与换机恢复")
+                    Text("自动双路备份与换机恢复")
                 } footer: {
-                    Text("局域网模式自动同时备份至「本地电脑」与「123盘」两处；外网模式仅备份至「123盘」并自动跳过本地电脑。同时手机本机「文件 → 我的 iPhone → FolioShelf → FolioShelf-Backup」也会保留一份实时镜像。")
+                    Text("直接复用下方书库地址与账号密码，无需单独配置或记忆任何恢复码。局域网自动同时备份到本地电脑和 123 盘；外网仅备份到 123 盘。换新机登录书库后会自动检测并提示一键恢复。")
                 }
 
                 Section("服务器与账号配置") {
@@ -443,48 +408,28 @@ struct SettingsView: View {
                         .fontWeight(.semibold)
                 }
             }
-            .sheet(item: $activeSheet) { sheet in
-                switch sheet {
-                case .webdavBind(let slot):
-                    WebDAVBackupSheet(
-                        mode: .bind(slot),
-                        onRestoredPayload: nil,
-                        onBoundSuccess: { msg in
-                            backupNoticeIsError = false
-                            backupNotice = msg
-                        }
-                    )
-                    .environmentObject(appState)
-                    .environmentObject(backupManager)
-                case .webdavRestore:
-                    WebDAVBackupSheet(
-                        mode: .restore,
-                        onRestoredPayload: { payload, src in
-                            pendingRestorePayload = payload
-                            pendingRestoreSource = src
-                            showRestoreConfirm = true
-                        },
-                        onBoundSuccess: nil
-                    )
-                    .environmentObject(appState)
-                    .environmentObject(backupManager)
-                case .exportFile(let url):
-                    ShareSheet(activityItems: [url])
-                        .presentationDetents([.medium, .large])
-                }
+            .sheet(item: $exportedFile) { item in
+                ShareSheet(activityItems: [item.url])
+                    .presentationDetents([.medium, .large])
             }
-            .alert("确认覆盖恢复全部数据？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
+            .alert("确认覆盖恢复全部数据？", isPresented: $showRestoreConfirm) {
                 Button("取消", role: .cancel) {
-                    pendingRestorePayload = nil
-                    pendingRestoreSource = nil
+                    pendingRestoreOffer = nil
+                    pendingJSONPayload = nil
                 }
                 Button("确认恢复") {
-                    Task { await executeRestore(payload: payload, source: pendingRestoreSource) }
+                    Task { await executePendingRestore() }
                 }
-            } message: { payload in
-                let df = DateFormatter()
-                let _ = { df.dateFormat = "yyyy-MM-dd HH:mm" }()
-                Text("备份时间：\(df.string(from: payload.createdAt))\n包含：\(payload.readingStats.count) 本阅读档案 · \(payload.totalBookmarksCount) 书签 · \(payload.totalHighlightsCount) 划线 · \(payload.shelfRoster.count) 本书架书籍\n\n将恢复服务器账号配置、全部阅读数据、偏好设置并在后台补全缺失的书架书籍。")
+            } message: {
+                let payload = pendingRestoreOffer?.payload ?? pendingJSONPayload
+                let src = pendingRestoreOffer?.sourceLabel ?? "本地 .json 文件"
+                if let payload {
+                    let df = DateFormatter()
+                    let _ = { df.dateFormat = "yyyy-MM-dd HH:mm" }()
+                    Text("来源：\(src) · 备份时间：\(df.string(from: payload.createdAt))\n包含：\(payload.readingStats.count) 本阅读档案 · \(payload.totalBookmarksCount) 书签 · \(payload.totalHighlightsCount) 划线 · \(payload.shelfRoster.count) 本书架书籍\n\n将恢复全部阅读数据、偏好设置并在后台补全缺失的书架书籍。")
+                } else {
+                    Text("确认恢复备份？")
+                }
             }
             .onChange(of: discoverCount) { _, _ in
                 backupManager.scheduleAutoBackup(appState: appState)
@@ -523,14 +468,6 @@ struct SettingsView: View {
         refreshTempCacheSize()
     }
 
-    private func copyRecoveryCode() {
-        guard let code = backupManager.generateCurrentRecoveryCode() else { return }
-        UIPasteboard.general.string = code
-        FolioHaptics.success()
-        backupNoticeIsError = false
-        backupNotice = "已复制一键换机配置码（包含已配置的云端与本地电脑 WebDAV 信息，请妥善保存）"
-    }
-
     private func triggerManualBackup() async {
         backupNotice = nil
         do {
@@ -539,14 +476,14 @@ struct SettingsView: View {
             FolioHaptics.success()
             backupNoticeIsError = false
             if res.cloudSucceeded && res.lanSucceeded {
-                backupNotice = "已双路同步至「本地电脑」与「123盘」（\(sizeStr)）"
+                backupNotice = "已双路备份至「本地电脑」与「123 盘」（\(sizeStr)）"
             } else if res.cloudSucceeded && res.lanSkippedForWAN {
-                backupNotice = "外网模式：已备份至「123盘」（\(sizeStr)），本地电脑已自动跳过"
+                backupNotice = "外网模式：已备份至「123 盘」（\(sizeStr)），本地电脑已自动跳过"
             } else if res.cloudSucceeded {
-                let extra = res.lanError.map { "；本地电脑失败：\($0)" } ?? ""
-                backupNotice = "已备份至「123盘」（\(sizeStr)）\(extra)"
+                let extra = res.lanError.map { "；本地电脑未连接（\($0)）" } ?? ""
+                backupNotice = "已备份至「123 盘」（\(sizeStr)）\(extra)"
             } else if res.lanSucceeded {
-                let extra = res.cloudError.map { "；123盘失败：\($0)" } ?? ""
+                let extra = res.cloudError.map { "；123 盘失败（\($0)）" } ?? ""
                 backupNotice = "已备份至「本地电脑」（\(sizeStr)）\(extra)"
             }
         } catch {
@@ -556,10 +493,30 @@ struct SettingsView: View {
         }
     }
 
+    private func checkServerRestore() async {
+        isCheckingRestore = true
+        backupNotice = nil
+        defer { isCheckingRestore = false }
+
+        if let offer = await backupManager.discoverLatestServerBackup(
+            config: appState.config,
+            password: ServerConfig.loadPassword(),
+            preferLAN: routeManager.activeRoute.isLAN
+        ) {
+            pendingRestoreOffer = offer
+            pendingJSONPayload = nil
+            showRestoreConfirm = true
+        } else {
+            FolioHaptics.error()
+            backupNoticeIsError = true
+            backupNotice = "暂未在云端 123 盘或本地电脑发现历史备份"
+        }
+    }
+
     private func exportBackupNow() {
         do {
             let url = try backupManager.exportStandaloneBackupFile(appState: appState)
-            activeSheet = .exportFile(url)
+            exportedFile = ExportedBackupFile(url: url)
         } catch {
             FolioHaptics.error()
             backupNoticeIsError = true
@@ -571,8 +528,8 @@ struct SettingsView: View {
         backupNotice = nil
         do {
             let payload = try await backupManager.inspectLocalJSONBackup(at: pickedURL)
-            pendingRestorePayload = payload
-            pendingRestoreSource = nil
+            pendingRestoreOffer = nil
+            pendingJSONPayload = payload
             showRestoreConfirm = true
         } catch {
             FolioHaptics.error()
@@ -581,18 +538,27 @@ struct SettingsView: View {
         }
     }
 
-    private func executeRestore(
-        payload: FolioShelfBackupPayload,
-        source: BackupSyncManager.WebDAVRestoreSource?
-    ) async {
+    private func executePendingRestore() async {
+        let payload: FolioShelfBackupPayload
+        let fontSrc: (URL, String, String)?
+        if let offer = pendingRestoreOffer {
+            payload = offer.payload
+            fontSrc = (offer.endpointBaseURL, offer.username, offer.password)
+        } else if let json = pendingJSONPayload {
+            payload = json
+            fontSrc = nil
+        } else {
+            return
+        }
+        pendingRestoreOffer = nil
+        pendingJSONPayload = nil
+
         let summary = await backupManager.restore(
             payload: payload,
-            webdavSource: source,
+            remoteFontSource: fontSrc,
             appState: appState,
             autoDownloadShelfBooks: true
         )
-        pendingRestorePayload = nil
-        pendingRestoreSource = nil
 
         lanURL = appState.config.lanURLString
         wanURL = appState.config.wanURLString
