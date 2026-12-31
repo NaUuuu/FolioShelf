@@ -14,6 +14,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 from config_store import SyncConfig, get_icon_path, is_autostart_enabled, set_autostart
+from lan_backup_server import LANBackupWebDAVServer, detect_lan_ip
 from openlist_client import OpenListClient
 from sync_engine import CalibreSyncEngine, SyncStatusSnapshot
 
@@ -60,6 +61,7 @@ class SyncAppGUI:
         self.log_queue: "queue.Queue[str]" = queue.Queue()
         self.status_queue: "queue.Queue[SyncStatusSnapshot]" = queue.Queue()
         self._tray_icon: Optional[pystray.Icon] = None
+        self._lan_backup_server: Optional[LANBackupWebDAVServer] = None
         self._is_quitting = False
 
         self.root = tk.Tk()
@@ -83,6 +85,7 @@ class SyncAppGUI:
             on_status=lambda snap: self.status_queue.put(snap),
         )
         self.engine.start()
+        self._restart_lan_backup_server()
         self._start_tray()
 
         if start_minimized:
@@ -200,10 +203,84 @@ class SyncAppGUI:
         ttk.Button(cfg_btns, text="测试 OpenList 连接", command=self._on_test_conn).pack(side=tk.LEFT, padx=(0, 10))
         ttk.Button(cfg_btns, text="保存并立即应用", command=self._on_save_config).pack(side=tk.LEFT)
 
+        # --- Tab 3: Local PC LAN Backup Receiver (WebDAV for FolioShelf iPhone) ---
+        lan_tab = ttk.Frame(notebook, padding=14)
+        notebook.add(lan_tab, text="手机数据本机备份（局域网）")
+        lan_tab.columnconfigure(1, weight=1)
+
+        self.var_lan_enabled = tk.BooleanVar(value=self.config.lan_backup_enabled)
+        self.var_lan_dir = tk.StringVar(value=self.config.lan_backup_dir)
+        self.var_lan_port = tk.StringVar(value=str(self.config.lan_backup_port))
+        self.var_lan_user = tk.StringVar(value=self.config.lan_backup_username)
+        self.var_lan_pass = tk.StringVar(value=self.config.lan_backup_password)
+        self.var_lan_url_preview = tk.StringVar(value=self._format_lan_backup_url())
+
+        ttk.Checkbutton(
+            lan_tab,
+            text="启用局域网 WebDAV 备份接收服务（供 iPhone 在局域网时自动双写到本机，保留最近 10 份历史快照）",
+            variable=self.var_lan_enabled,
+        ).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, 10))
+
+        ttk.Label(lan_tab, text="本机备份保存目录:").grid(row=1, column=0, sticky=tk.W, pady=6, padx=(0, 10))
+        ttk.Entry(lan_tab, textvariable=self.var_lan_dir, width=50).grid(row=1, column=1, sticky=tk.EW, pady=6)
+        ttk.Button(lan_tab, text="浏览…", command=self._browse_lan_backup_dir).grid(row=1, column=2, padx=(8, 0))
+
+        ttk.Label(lan_tab, text="局域网监听端口:").grid(row=2, column=0, sticky=tk.W, pady=6, padx=(0, 10))
+        ttk.Entry(lan_tab, textvariable=self.var_lan_port, width=20).grid(row=2, column=1, sticky=tk.W, pady=6)
+
+        ttk.Label(lan_tab, text="备份用户名:").grid(row=3, column=0, sticky=tk.W, pady=6, padx=(0, 10))
+        ttk.Entry(lan_tab, textvariable=self.var_lan_user, width=30).grid(row=3, column=1, sticky=tk.W, pady=6)
+
+        ttk.Label(lan_tab, text="备份密码:").grid(row=4, column=0, sticky=tk.W, pady=6, padx=(0, 10))
+        ttk.Entry(lan_tab, textvariable=self.var_lan_pass, width=30, show="*").grid(row=4, column=1, sticky=tk.W, pady=6)
+
+        ttk.Label(lan_tab, text="手机端填写地址:").grid(row=5, column=0, sticky=tk.W, pady=10, padx=(0, 10))
+        ttk.Entry(lan_tab, textvariable=self.var_lan_url_preview, state="readonly").grid(row=5, column=1, sticky=tk.EW, pady=10)
+        ttk.Button(lan_tab, text="复制地址", command=self._copy_lan_url).grid(row=5, column=2, padx=(8, 0))
+
+        ttk.Button(lan_tab, text="保存并重启本机备份服务", command=self._on_save_config).grid(row=6, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+
     def _browse_library(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.var_lib.get() or None)
         if chosen:
             self.var_lib.set(chosen)
+
+    def _browse_lan_backup_dir(self) -> None:
+        chosen = filedialog.askdirectory(initialdir=self.var_lan_dir.get() or None)
+        if chosen:
+            self.var_lan_dir.set(chosen)
+
+    def _format_lan_backup_url(self) -> str:
+        ip = detect_lan_ip()
+        port = self.config.lan_backup_port
+        return f"http://{ip}:{port}/dav"
+
+    def _copy_lan_url(self) -> None:
+        url = self.var_lan_url_preview.get()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(url)
+        self.log_queue.put(f"[本机备份] 已复制局域网 WebDAV 地址: {url}")
+
+    def _restart_lan_backup_server(self) -> None:
+        if self._lan_backup_server:
+            self._lan_backup_server.stop()
+            self._lan_backup_server = None
+        if not self.config.lan_backup_enabled:
+            return
+        bdir = Path(self.config.lan_backup_dir) if self.config.lan_backup_dir else (Path.home() / "FolioShelfBackup")
+        try:
+            srv = LANBackupWebDAVServer(
+                backup_dir=bdir,
+                port=int(self.config.lan_backup_port),
+                username=self.config.lan_backup_username,
+                password=self.config.lan_backup_password,
+                on_log=lambda line: self.log_queue.put(line),
+            )
+            srv.start()
+            self._lan_backup_server = srv
+            self.var_lan_url_preview.set(self._format_lan_backup_url())
+        except Exception as exc:
+            self.log_queue.put(f"[本机备份] 启动失败: {exc}")
 
     def _on_full_sync(self) -> None:
         self.engine.trigger_full_sync(remote_audit=True)
@@ -232,6 +309,11 @@ class SyncAppGUI:
         cfg.reconcile_interval_minutes = max(1, int(self.var_interval.get() or "15"))
         cfg.upload_workers = max(1, min(4, int(self.var_workers.get() or "2")))
         cfg.delete_remote_orphans = bool(self.var_delete.get())
+        cfg.lan_backup_enabled = bool(self.var_lan_enabled.get())
+        cfg.lan_backup_dir = self.var_lan_dir.get().strip()
+        cfg.lan_backup_port = max(1024, min(65535, int(self.var_lan_port.get() or "22021")))
+        cfg.lan_backup_username = self.var_lan_user.get().strip()
+        cfg.lan_backup_password = self.var_lan_pass.get()
         return cfg
 
     def _on_test_conn(self) -> None:
@@ -258,6 +340,7 @@ class SyncAppGUI:
             cfg.save()
             self.config = cfg
             self.engine.update_config(cfg)
+            self._restart_lan_backup_server()
             messagebox.showinfo("已保存", "配置已保存并立即生效。")
         except Exception as exc:
             messagebox.showerror("保存失败", str(exc))
@@ -331,6 +414,8 @@ class SyncAppGUI:
                 self._tray_icon.stop()
             except Exception:
                 pass
+        if self._lan_backup_server:
+            self._lan_backup_server.stop()
         self.engine.stop()
         self.root.destroy()
 

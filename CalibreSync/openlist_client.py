@@ -27,6 +27,11 @@ class OpenListError(RuntimeError):
     pass
 
 
+class OpenListAuthError(OpenListError):
+    """Raised on 401/429 auth failure so the engine stops retrying instead of triggering rate-limit lockouts."""
+    pass
+
+
 class _StreamingFileReader:
     """File-like streaming reader that never buffers multi-GB files in RAM and reports live progress."""
 
@@ -99,6 +104,7 @@ class OpenListClient:
                 return self._token
             # 1. Plain /api/auth/login
             last_err = "Login failed"
+            last_code = 0
             try:
                 r = self._session.post(
                     f"{self.base_url}/api/auth/login",
@@ -106,14 +112,20 @@ class OpenListClient:
                     timeout=15,
                 )
                 body = r.json()
-                if body.get("code") == 200 and (body.get("data") or {}).get("token"):
+                last_code = int(body.get("code") or r.status_code)
+                if last_code == 200 and (body.get("data") or {}).get("token"):
                     self._token = body["data"]["token"]
                     return self._token
-                last_err = body.get("message") or f"HTTP {r.status_code}"
+                last_err = str(body.get("message") or f"HTTP {r.status_code}")
+                # Do NOT spam login/hash retries when OpenList already rate-limited (429)
+                if last_code == 429:
+                    raise OpenListAuthError(f"OpenList 登录已被临时限流 (429): {last_err}")
+            except OpenListAuthError:
+                raise
             except Exception as exc:
                 last_err = str(exc)
 
-            # 2. Hashed /api/auth/login/hash fallback
+            # 2. Hashed /api/auth/login/hash fallback (only if plain login was not accepted)
             for salt in self.HASH_SALTS:
                 try:
                     hashed = hashlib.sha256((self.password + salt).encode("utf-8")).hexdigest()
@@ -123,12 +135,19 @@ class OpenListClient:
                         timeout=15,
                     )
                     body = r.json()
-                    if body.get("code") == 200 and (body.get("data") or {}).get("token"):
+                    code = int(body.get("code") or r.status_code)
+                    if code == 200 and (body.get("data") or {}).get("token"):
                         self._token = body["data"]["token"]
                         return self._token
+                    if code == 429:
+                        raise OpenListAuthError(f"OpenList 登录已被临时限流 (429): {body.get('message')}")
+                except OpenListAuthError:
+                    raise
                 except Exception:
                     continue
 
+            if last_code in (400, 401, 403):
+                raise OpenListAuthError(f"OpenList 用户名或密码错误 ({last_code}): {last_err}")
             raise OpenListError(f"OpenList 登录失败: {last_err}")
 
     def _post_json(self, path: str, payload: dict, timeout: int = 30) -> dict:

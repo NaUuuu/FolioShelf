@@ -63,15 +63,64 @@ struct BackupRestoreSummary {
     let connectionError: String?
 }
 
-// MARK: - WebDAV Cloud Backup Configuration & One-Line Recovery Code
+struct DualBackupExecutionSummary {
+    let cloudSucceeded: Bool
+    let lanSucceeded: Bool
+    let lanSkippedForWAN: Bool
+    let cloudError: String?
+    let lanError: String?
+    let payloadBytes: Int64
+}
+
+// MARK: - Dual WebDAV Backup Slots (Cloud 123pan + LAN Local PC)
+
+enum WebDAVBackupSlot: String, CaseIterable, Identifiable {
+    case cloud
+    case lanPC
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cloud: return "云端备份（123盘 · 局域网与外网通用）"
+        case .lanPC: return "本地电脑备份（仅局域网模式双写）"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .cloud: return "云端（123盘）"
+        case .lanPC: return "本地电脑（局域网）"
+        }
+    }
+
+    var defaultsKey: String {
+        switch self {
+        case .cloud: return "folioshelf.webdav_backup_config.v1"
+        case .lanPC: return "folioshelf.webdav_lan_backup_config.v1"
+        }
+    }
+
+    var passwordAccount: String {
+        switch self {
+        case .cloud: return "webdav_backup_password"
+        case .lanPC: return "lan_webdav_backup_password"
+        }
+    }
+
+    var uploadedFontsKey: String {
+        switch self {
+        case .cloud: return "folioshelf.backup.uploaded_fonts.v1"
+        case .lanPC: return "folioshelf.backup.lan_uploaded_fonts.v1"
+        }
+    }
+}
 
 struct WebDAVBackupConfig: Codable, Equatable {
     var endpointURLString: String = ""
     var username: String = ""
     var subfolder: String = "FolioShelf"
 
-    static let defaultsKey = "folioshelf.webdav_backup_config.v1"
-    static let passwordAccount = "webdav_backup_password"
     static let recoveryCodePrefix = "folioshelf-webdav://"
 
     var isConfigured: Bool {
@@ -95,7 +144,7 @@ struct WebDAVBackupConfig: Codable, Equatable {
         var raw = endpointURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
         if !raw.lowercased().hasPrefix("http://") && !raw.lowercased().hasPrefix("https://") {
-            raw = "https://" + raw
+            raw = "http://" + raw
         }
         while raw.hasSuffix("/") {
             raw.removeLast()
@@ -118,58 +167,83 @@ struct WebDAVBackupConfig: Codable, Equatable {
         return base
     }
 
-    static func load() -> WebDAVBackupConfig {
-        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+    static func load(slot: WebDAVBackupSlot = .cloud) -> WebDAVBackupConfig {
+        guard let data = UserDefaults.standard.data(forKey: slot.defaultsKey),
               let decoded = try? JSONDecoder().decode(WebDAVBackupConfig.self, from: data) else {
             return WebDAVBackupConfig()
         }
         return decoded
     }
 
-    func save() {
+    func save(slot: WebDAVBackupSlot = .cloud) {
         if let data = try? JSONEncoder().encode(self) {
-            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+            UserDefaults.standard.set(data, forKey: slot.defaultsKey)
         }
     }
 
-    static func clear() {
-        UserDefaults.standard.removeObject(forKey: defaultsKey)
-        savePassword("")
+    static func clear(slot: WebDAVBackupSlot) {
+        UserDefaults.standard.removeObject(forKey: slot.defaultsKey)
+        savePassword("", slot: slot)
     }
 
-    static func loadPassword() -> String {
-        KeychainHelper.load(account: passwordAccount) ?? ""
+    static func loadPassword(slot: WebDAVBackupSlot = .cloud) -> String {
+        KeychainHelper.load(account: slot.passwordAccount) ?? ""
     }
 
-    static func savePassword(_ password: String) {
+    static func savePassword(_ password: String, slot: WebDAVBackupSlot = .cloud) {
         if password.isEmpty {
-            KeychainHelper.delete(account: passwordAccount)
+            KeychainHelper.delete(account: slot.passwordAccount)
         } else {
-            KeychainHelper.save(password, account: passwordAccount)
+            KeychainHelper.save(password, account: slot.passwordAccount)
         }
     }
 
-    // Compact one-line recovery code for instant new-phone restore
+    // Backwards-compatible one-line recovery code carrying Cloud and optional LAN PC WebDAV configs
     private struct RecoveryEnvelope: Codable {
         let u: String
         let n: String
         let p: String
         let f: String
+        var lu: String? = nil
+        var ln: String? = nil
+        var lp: String? = nil
+        var lf: String? = nil
     }
 
-    func makeRecoveryCode(password: String) -> String? {
-        guard isConfigured else { return nil }
-        let env = RecoveryEnvelope(
-            u: endpointURLString.trimmingCharacters(in: .whitespacesAndNewlines),
-            n: username.trimmingCharacters(in: .whitespacesAndNewlines),
-            p: password,
-            f: cleanedSubfolder
+    static func makeRecoveryCode(
+        cloudConfig: WebDAVBackupConfig,
+        cloudPassword: String,
+        lanConfig: WebDAVBackupConfig?,
+        lanPassword: String?
+    ) -> String? {
+        let primary = cloudConfig.isConfigured ? cloudConfig : (lanConfig ?? WebDAVBackupConfig())
+        let primaryPass = cloudConfig.isConfigured ? cloudPassword : (lanPassword ?? "")
+        guard primary.isConfigured else { return nil }
+
+        var env = RecoveryEnvelope(
+            u: primary.endpointURLString.trimmingCharacters(in: .whitespacesAndNewlines),
+            n: primary.username.trimmingCharacters(in: .whitespacesAndNewlines),
+            p: primaryPass,
+            f: primary.cleanedSubfolder
         )
+        if cloudConfig.isConfigured, let lan = lanConfig, lan.isConfigured {
+            env.lu = lan.endpointURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+            env.ln = lan.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            env.lp = lanPassword ?? ""
+            env.lf = lan.cleanedSubfolder
+        }
         guard let data = try? JSONEncoder().encode(env) else { return nil }
         return Self.recoveryCodePrefix + data.base64EncodedString()
     }
 
-    static func parseRecoveryCode(_ rawCode: String) -> (config: WebDAVBackupConfig, password: String)? {
+    struct ParsedRecoveryCode {
+        let cloudConfig: WebDAVBackupConfig
+        let cloudPassword: String
+        let lanConfig: WebDAVBackupConfig?
+        let lanPassword: String?
+    }
+
+    static func parseRecoveryCode(_ rawCode: String) -> ParsedRecoveryCode? {
         let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.lowercased().hasPrefix(recoveryCodePrefix) else { return nil }
         let b64 = String(trimmed.dropFirst(recoveryCodePrefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,9 +251,28 @@ struct WebDAVBackupConfig: Codable, Equatable {
               let env = try? JSONDecoder().decode(RecoveryEnvelope.self, from: data) else {
             return nil
         }
-        let cfg = WebDAVBackupConfig(endpointURLString: env.u, username: env.n, subfolder: env.f)
-        guard cfg.isConfigured else { return nil }
-        return (cfg, env.p)
+        let cloudCfg = WebDAVBackupConfig(endpointURLString: env.u, username: env.n, subfolder: env.f)
+        guard cloudCfg.isConfigured else { return nil }
+
+        var lanCfg: WebDAVBackupConfig? = nil
+        var lanPwd: String? = nil
+        if let lu = env.lu, !lu.isEmpty {
+            let candidate = WebDAVBackupConfig(
+                endpointURLString: lu,
+                username: env.ln ?? "",
+                subfolder: env.lf ?? "FolioShelf"
+            )
+            if candidate.isConfigured {
+                lanCfg = candidate
+                lanPwd = env.lp ?? ""
+            }
+        }
+        return ParsedRecoveryCode(
+            cloudConfig: cloudCfg,
+            cloudPassword: env.p,
+            lanConfig: lanCfg,
+            lanPassword: lanPwd
+        )
     }
 }
 
@@ -193,11 +286,11 @@ enum BackupSyncError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .webdavNotConfigured:
-            return "尚未配置 WebDAV 云备份地址。"
+            return "尚未配置 WebDAV 备份地址。"
         case .invalidURL:
             return "WebDAV 地址格式无效，请检查是否包含 http:// 或 https://。"
         case .backupFileNotFound:
-            return "云端尚未找到备份文件（FolioShelf-Backup.json）。"
+            return "远端尚未找到备份文件（FolioShelf-Backup.json）。"
         case .invalidBackupFile:
             return "备份文件格式无效或已损坏，无法解析。"
         case .serverRejected(let code, let detail):
@@ -212,42 +305,45 @@ enum BackupSyncError: LocalizedError {
     }
 }
 
-// MARK: - WebDAV + Local Auto-Mirror Backup & Full Out-of-the-Box Restore Manager
+// MARK: - Dual WebDAV (Cloud 123pan + LAN Local PC) + Local Mirror Backup Manager
 
 @MainActor
 final class BackupSyncManager: ObservableObject {
     nonisolated static let backupFileName = "FolioShelf-Backup.json"
 
     private static let autoEnabledKey = "folioshelf.backup.auto_enabled.v2"
-    private static let lastBackupAtKey = "folioshelf.backup.last_at.v2"
+    private static let lastCloudAtKey = "folioshelf.backup.last_at.v2"
+    private static let lastLANAtKey = "folioshelf.backup.last_lan_at.v1"
     private static let lastBackupSizeKey = "folioshelf.backup.last_size.v2"
-    private static let uploadedFontsKey = "folioshelf.backup.uploaded_fonts.v1"
 
-    @Published var webdavConfig: WebDAVBackupConfig
+    @Published var cloudWebDAVConfig: WebDAVBackupConfig
+    @Published var lanWebDAVConfig: WebDAVBackupConfig
     @Published var isAutoBackupEnabled: Bool {
         didSet {
             UserDefaults.standard.set(isAutoBackupEnabled, forKey: Self.autoEnabledKey)
         }
     }
-    @Published private(set) var lastBackupAt: Date?
+    @Published private(set) var lastCloudBackupAt: Date?
+    @Published private(set) var lastLANBackupAt: Date?
     @Published private(set) var lastBackupSizeBytes: Int64 = 0
     @Published private(set) var isBackingUp: Bool = false
     @Published private(set) var isRestoringShelfBooks: Bool = false
     @Published private(set) var shelfRestoreProgressText: String? = nil
-    @Published private(set) var lastErrorMessage: String? = nil
+    @Published private(set) var lastCloudError: String? = nil
+    @Published private(set) var lastLANError: String? = nil
 
     private var debouncedBackupTask: Task<Void, Never>?
 
     private nonisolated static var davSession: URLSession {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 120
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg)
     }
 
-    var isWebDAVConfigured: Bool {
-        webdavConfig.isConfigured
+    var hasAnyWebDAVConfigured: Bool {
+        cloudWebDAVConfig.isConfigured || lanWebDAVConfig.isConfigured
     }
 
     var formattedLastBackupSize: String {
@@ -255,18 +351,25 @@ final class BackupSyncManager: ObservableObject {
         return StorageMaintenanceManager.formattedBytes(lastBackupSizeBytes)
     }
 
-    var formattedLastBackupTime: String {
-        guard let date = lastBackupAt else { return "尚未备份" }
+    func formattedRelativeTime(_ date: Date?) -> String {
+        guard let date else { return "尚未备份" }
         let rel = RelativeDateTimeFormatter()
         rel.locale = Locale(identifier: "zh_CN")
         rel.unitsStyle = .short
         return rel.localizedString(for: date, relativeTo: Date())
     }
 
+    func config(for slot: WebDAVBackupSlot) -> WebDAVBackupConfig {
+        slot == .cloud ? cloudWebDAVConfig : lanWebDAVConfig
+    }
+
     init() {
-        self.webdavConfig = WebDAVBackupConfig.load()
-        let ts = UserDefaults.standard.double(forKey: Self.lastBackupAtKey)
-        self.lastBackupAt = ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        self.cloudWebDAVConfig = WebDAVBackupConfig.load(slot: .cloud)
+        self.lanWebDAVConfig = WebDAVBackupConfig.load(slot: .lanPC)
+        let cloudTs = UserDefaults.standard.double(forKey: Self.lastCloudAtKey)
+        self.lastCloudBackupAt = cloudTs > 0 ? Date(timeIntervalSince1970: cloudTs) : nil
+        let lanTs = UserDefaults.standard.double(forKey: Self.lastLANAtKey)
+        self.lastLANBackupAt = lanTs > 0 ? Date(timeIntervalSince1970: lanTs) : nil
         self.lastBackupSizeBytes = Int64(UserDefaults.standard.integer(forKey: Self.lastBackupSizeKey))
         if UserDefaults.standard.object(forKey: Self.autoEnabledKey) == nil {
             self.isAutoBackupEnabled = true
@@ -275,9 +378,10 @@ final class BackupSyncManager: ObservableObject {
         }
     }
 
-    // MARK: - Configure / Disconnect WebDAV
+    // MARK: - Configure / Disconnect WebDAV Slot
 
     func saveAndTestWebDAV(
+        slot: WebDAVBackupSlot,
         endpointURL: String,
         username: String,
         password: String,
@@ -294,37 +398,48 @@ final class BackupSyncManager: ObservableObject {
         }
 
         isBackingUp = true
-        lastErrorMessage = nil
+        if slot == .cloud { lastCloudError = nil } else { lastLANError = nil }
         defer { isBackingUp = false }
 
-        // Test connection and ensure backup folder exists before saving
         try await Self.ensureRemoteBackupFolders(config: newCfg, password: password)
 
-        newCfg.save()
-        WebDAVBackupConfig.savePassword(password)
-        webdavConfig = newCfg
+        newCfg.save(slot: slot)
+        WebDAVBackupConfig.savePassword(password, slot: slot)
+        if slot == .cloud {
+            cloudWebDAVConfig = newCfg
+        } else {
+            lanWebDAVConfig = newCfg
+        }
         isAutoBackupEnabled = true
-        // Reset uploaded-fonts cache so fonts are mirrored to the newly bound WebDAV
-        UserDefaults.standard.removeObject(forKey: Self.uploadedFontsKey)
+        UserDefaults.standard.removeObject(forKey: slot.uploadedFontsKey)
 
-        // Immediately push the first complete backup
-        try await uploadBackupPayload(config: newCfg, password: password, appState: appState)
+        // Immediately write initial backup to this target
+        let jsonData = try encodePayload(from: appState)
+        try await uploadToSlot(slot: slot, config: newCfg, password: password, jsonData: jsonData)
     }
 
-    func disconnectWebDAV() {
-        debouncedBackupTask?.cancel()
-        WebDAVBackupConfig.clear()
-        UserDefaults.standard.removeObject(forKey: Self.uploadedFontsKey)
-        webdavConfig = WebDAVBackupConfig()
-        lastErrorMessage = nil
+    func disconnectWebDAV(slot: WebDAVBackupSlot) {
+        WebDAVBackupConfig.clear(slot: slot)
+        UserDefaults.standard.removeObject(forKey: slot.uploadedFontsKey)
+        if slot == .cloud {
+            cloudWebDAVConfig = WebDAVBackupConfig()
+            lastCloudError = nil
+        } else {
+            lanWebDAVConfig = WebDAVBackupConfig()
+            lastLANError = nil
+        }
     }
 
     func generateCurrentRecoveryCode() -> String? {
-        guard webdavConfig.isConfigured else { return nil }
-        return webdavConfig.makeRecoveryCode(password: WebDAVBackupConfig.loadPassword())
+        WebDAVBackupConfig.makeRecoveryCode(
+            cloudConfig: cloudWebDAVConfig,
+            cloudPassword: WebDAVBackupConfig.loadPassword(slot: .cloud),
+            lanConfig: lanWebDAVConfig.isConfigured ? lanWebDAVConfig : nil,
+            lanPassword: lanWebDAVConfig.isConfigured ? WebDAVBackupConfig.loadPassword(slot: .lanPC) : nil
+        )
     }
 
-    // MARK: - Automatic & Manual Backup Execution
+    // MARK: - Route-Aware Automatic & Manual Dual Backup Execution
 
     func scheduleAutoBackup(appState: AppState, delaySeconds: Double = 2.5) {
         debouncedBackupTask?.cancel()
@@ -333,33 +448,147 @@ final class BackupSyncManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
             }
             guard let self, let appState, !Task.isCancelled else { return }
-            // Always update local mirror snapshot; upload to WebDAV if configured & enabled
             self.writeLocalMirrorSnapshot(appState: appState)
-            guard self.isAutoBackupEnabled, self.isWebDAVConfigured else { return }
-            try? await self.performBackupNow(appState: appState)
+            guard self.isAutoBackupEnabled, self.hasAnyWebDAVConfigured else { return }
+            _ = try? await self.performDualBackupNow(appState: appState)
         }
     }
 
-    func performBackupNow(appState: AppState) async throws {
+    /// Route-aware dual backup:
+    /// - LAN mode: backs up to BOTH Cloud (123pan) AND Local PC in parallel.
+    /// - WAN mode: backs up ONLY to Cloud (123pan) and cleanly skips Local PC without errors or timeouts.
+    func performDualBackupNow(appState: AppState) async throws -> DualBackupExecutionSummary {
         writeLocalMirrorSnapshot(appState: appState)
-        guard webdavConfig.isConfigured else {
+        guard hasAnyWebDAVConfigured else {
             throw BackupSyncError.webdavNotConfigured
         }
 
         isBackingUp = true
-        lastErrorMessage = nil
         defer { isBackingUp = false }
 
-        let password = WebDAVBackupConfig.loadPassword()
-        try await uploadBackupPayload(config: webdavConfig, password: password, appState: appState)
+        let jsonData = try encodePayload(from: appState)
+        let isLAN = appState.routeManager.activeRoute.isLAN
+
+        var cloudOk = false
+        var cloudErr: String? = nil
+        var lanOk = false
+        var lanErr: String? = nil
+        var lanSkipped = false
+
+        // Run Cloud + LAN PC backups concurrently when in LAN mode
+        async let cloudTask: (Bool, String?) = {
+            guard self.cloudWebDAVConfig.isConfigured else { return (false, nil) }
+            do {
+                try await self.uploadToSlot(
+                    slot: .cloud,
+                    config: self.cloudWebDAVConfig,
+                    password: WebDAVBackupConfig.loadPassword(slot: .cloud),
+                    jsonData: jsonData
+                )
+                return (true, nil)
+            } catch {
+                return (false, error.localizedDescription)
+            }
+        }()
+
+        async let lanTask: (Bool, Bool, String?) = {
+            guard self.lanWebDAVConfig.isConfigured else { return (false, false, nil) }
+            guard isLAN else {
+                // WAN / Offline mode: strictly skip Local PC backup
+                return (false, true, nil)
+            }
+            do {
+                try await self.uploadToSlot(
+                    slot: .lanPC,
+                    config: self.lanWebDAVConfig,
+                    password: WebDAVBackupConfig.loadPassword(slot: .lanPC),
+                    jsonData: jsonData
+                )
+                return (true, false, nil)
+            } catch {
+                return (false, false, error.localizedDescription)
+            }
+        }()
+
+        let (cOk, cErr) = await cloudTask
+        let (lOk, lSkip, lErr) = await lanTask
+        cloudOk = cOk
+        cloudErr = cErr
+        lanOk = lOk
+        lanSkipped = lSkip
+        lanErr = lErr
+
+        lastCloudError = cloudErr
+        lastLANError = lanSkipped ? nil : lanErr
+
+        if !cloudOk && !lanOk {
+            if let firstErr = cloudErr ?? lanErr {
+                throw BackupSyncError.serverRejected(0, firstErr)
+            }
+            if lanSkipped && !cloudWebDAVConfig.isConfigured {
+                throw BackupSyncError.serverRejected(0, "当前为外网模式，未配置云端 123 盘备份，本地电脑备份已跳过")
+            }
+        }
+
+        return DualBackupExecutionSummary(
+            cloudSucceeded: cloudOk,
+            lanSucceeded: lanOk,
+            lanSkippedForWAN: lanSkipped,
+            cloudError: cloudErr,
+            lanError: lanErr,
+            payloadBytes: Int64(jsonData.count)
+        )
+    }
+
+    private func encodePayload(from appState: AppState) throws -> Data {
+        let payload = buildPayload(from: appState)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(payload)
+    }
+
+    private func uploadToSlot(
+        slot: WebDAVBackupSlot,
+        config: WebDAVBackupConfig,
+        password: String,
+        jsonData: Data
+    ) async throws {
+        guard let dirURL = config.backupDirectoryURL else {
+            throw BackupSyncError.invalidURL
+        }
+        try await Self.ensureRemoteBackupFolders(config: config, password: password)
+        let fileURL = dirURL.appendingPathComponent(Self.backupFileName)
+        try await Self.davPut(url: fileURL, data: jsonData, contentType: "application/json", username: config.username, password: password)
+
+        let alreadyUploaded = Set(UserDefaults.standard.stringArray(forKey: slot.uploadedFontsKey) ?? [])
+        let newlyUploaded = await Self.mirrorLocalCustomFontsToWebDAV(
+            backupDirURL: dirURL,
+            username: config.username,
+            password: password,
+            alreadyUploaded: alreadyUploaded
+        )
+        if !newlyUploaded.isEmpty {
+            let merged = Array(alreadyUploaded.union(newlyUploaded))
+            UserDefaults.standard.set(merged, forKey: slot.uploadedFontsKey)
+        }
+
+        let now = Date()
+        lastBackupSizeBytes = Int64(jsonData.count)
+        UserDefaults.standard.set(jsonData.count, forKey: Self.lastBackupSizeKey)
+        if slot == .cloud {
+            lastCloudBackupAt = now
+            lastCloudError = nil
+            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastCloudAtKey)
+        } else {
+            lastLANBackupAt = now
+            lastLANError = nil
+            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastLANAtKey)
+        }
     }
 
     /// Always maintains a lightweight local snapshot inside Documents/FolioShelf-Backup/ (visible in Files app).
     func writeLocalMirrorSnapshot(appState: AppState) {
-        let payload = buildPayload(from: appState)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(payload) else { return }
+        guard let data = try? encodePayload(from: appState) else { return }
         Task.detached(priority: .utility) {
             let fm = FileManager.default
             guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
@@ -367,50 +596,6 @@ final class BackupSyncManager: ObservableObject {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let fileURL = dir.appendingPathComponent(Self.backupFileName)
             try? data.write(to: fileURL, options: .atomic)
-        }
-    }
-
-    private func uploadBackupPayload(
-        config: WebDAVBackupConfig,
-        password: String,
-        appState: AppState
-    ) async throws {
-        let payload = buildPayload(from: appState)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let jsonData = try encoder.encode(payload)
-
-        guard let dirURL = config.backupDirectoryURL else {
-            throw BackupSyncError.invalidURL
-        }
-
-        do {
-            try await Self.ensureRemoteBackupFolders(config: config, password: password)
-            let fileURL = dirURL.appendingPathComponent(Self.backupFileName)
-            try await Self.davPut(url: fileURL, data: jsonData, contentType: "application/json", username: config.username, password: password)
-
-            // Mirror any newly imported local custom fonts into <WebDAV>/CustomFonts/
-            let alreadyUploaded = Set(UserDefaults.standard.stringArray(forKey: Self.uploadedFontsKey) ?? [])
-            let newlyUploaded = await Self.mirrorLocalCustomFontsToWebDAV(
-                backupDirURL: dirURL,
-                username: config.username,
-                password: password,
-                alreadyUploaded: alreadyUploaded
-            )
-            if !newlyUploaded.isEmpty {
-                let merged = Array(alreadyUploaded.union(newlyUploaded))
-                UserDefaults.standard.set(merged, forKey: Self.uploadedFontsKey)
-            }
-
-            let now = Date()
-            lastBackupAt = now
-            lastBackupSizeBytes = Int64(jsonData.count)
-            lastErrorMessage = nil
-            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastBackupAtKey)
-            UserDefaults.standard.set(jsonData.count, forKey: Self.lastBackupSizeKey)
-        } catch {
-            lastErrorMessage = error.localizedDescription
-            throw error
         }
     }
 
@@ -455,9 +640,17 @@ final class BackupSyncManager: ObservableObject {
         }.value
     }
 
+    struct WebDAVRestoreSource {
+        let primarySlot: WebDAVBackupSlot
+        let primaryConfig: WebDAVBackupConfig
+        let primaryPassword: String
+        let pairedLANConfig: WebDAVBackupConfig?
+        let pairedLANPassword: String?
+    }
+
     func restore(
         payload: FolioShelfBackupPayload,
-        webdavSource: (config: WebDAVBackupConfig, password: String)?,
+        webdavSource: WebDAVRestoreSource?,
         appState: AppState,
         autoDownloadShelfBooks: Bool = true
     ) async -> BackupRestoreSummary {
@@ -491,19 +684,28 @@ final class BackupSyncManager: ObservableObject {
         defaults.set(payload.recentLibrarySearches, forKey: "folioshelf.recent_searches.v1")
         defaults.set(payload.recentReaderSearches, forKey: "folioshelf.reader_search_history.v1")
 
-        // 5. Save WebDAV binding & restore custom fonts from WebDAV if restored via WebDAV
+        // 5. Save WebDAV binding(s) & restore custom fonts from WebDAV
         var restoredFonts = 0
-        if let webdavSource {
-            webdavSource.config.save()
-            WebDAVBackupConfig.savePassword(webdavSource.password)
-            webdavConfig = webdavSource.config
+        if let src = webdavSource {
+            src.primaryConfig.save(slot: src.primarySlot)
+            WebDAVBackupConfig.savePassword(src.primaryPassword, slot: src.primarySlot)
+            if src.primarySlot == .cloud {
+                cloudWebDAVConfig = src.primaryConfig
+            } else {
+                lanWebDAVConfig = src.primaryConfig
+            }
+            if let pairedLAN = src.pairedLANConfig, pairedLAN.isConfigured {
+                pairedLAN.save(slot: .lanPC)
+                WebDAVBackupConfig.savePassword(src.pairedLANPassword ?? "", slot: .lanPC)
+                lanWebDAVConfig = pairedLAN
+            }
             isAutoBackupEnabled = true
 
-            if let dirURL = webdavSource.config.backupDirectoryURL {
+            if let dirURL = src.primaryConfig.backupDirectoryURL {
                 restoredFonts = await Self.restoreCustomFontsFromWebDAV(
                     backupDirURL: dirURL,
-                    username: webdavSource.config.username,
-                    password: webdavSource.password
+                    username: src.primaryConfig.username,
+                    password: src.primaryPassword
                 )
             }
         }
@@ -522,7 +724,7 @@ final class BackupSyncManager: ObservableObject {
             connected = (connErr == nil)
         }
 
-        // 7. Re-download missing Bookshelf books in background so user gets an out-of-the-box bookshelf
+        // 7. Re-download missing Bookshelf books in background
         var queuedCount = 0
         if autoDownloadShelfBooks && connected && !payload.shelfRoster.isEmpty {
             let missing = payload.shelfRoster.filter { item in
@@ -614,7 +816,7 @@ final class BackupSyncManager: ObservableObject {
 
     private func buildPayload(from appState: AppState) -> FolioShelfBackupPayload {
         let defaults = UserDefaults.standard
-        let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.7.0"
+        let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.0"
         let shelfRoster = appState.downloadStore.records.map { rec in
             BackedUpShelfBook(
                 bookId: rec.bookId,
@@ -650,7 +852,7 @@ final class BackupSyncManager: ObservableObject {
         )
     }
 
-    // MARK: - Low-Level Standard WebDAV HTTP Operations (Works 100% on Sideloaded iOS)
+    // MARK: - Low-Level Standard WebDAV HTTP Operations
 
     nonisolated private static func basicAuthHeader(username: String, password: String) -> String? {
         guard !username.isEmpty || !password.isEmpty else { return nil }
@@ -681,7 +883,6 @@ final class BackupSyncManager: ObservableObject {
         guard let baseURL = config.normalizedBaseURL else {
             throw BackupSyncError.invalidURL
         }
-        // 1. Verify base endpoint credentials with PROPFIND Depth: 0
         var probe = davRequest(url: baseURL, method: "PROPFIND", username: config.username, password: password)
         probe.setValue("0", forHTTPHeaderField: "Depth")
         let (probeData, probeResp) = try await davSession.data(for: probe)
@@ -696,7 +897,6 @@ final class BackupSyncManager: ObservableObject {
             throw BackupSyncError.serverRejected(http.statusCode, body)
         }
 
-        // 2. Ensure nested subfolder path segments exist via MKCOL
         var cursor = baseURL
         let sub = config.cleanedSubfolder
         if !sub.isEmpty {
@@ -711,7 +911,6 @@ final class BackupSyncManager: ObservableObject {
         let req = davRequest(url: url, method: "MKCOL", username: username, password: password)
         let (data, resp) = try await davSession.data(for: req)
         guard let http = resp as? HTTPURLResponse else { return }
-        // 200/201/204 = created; 405/301/409 = already exists on most WebDAV servers (OpenList/Nextcloud/Nutstore)
         if (200...299).contains(http.statusCode) || http.statusCode == 405 || http.statusCode == 301 || http.statusCode == 409 {
             return
         }
@@ -800,7 +999,6 @@ final class BackupSyncManager: ObservableObject {
             return 0
         }
 
-        // Extract font filenames from WebDAV <href> tags safely across namespaces
         let pattern = "<(?:[A-Za-z0-9_]+:)?href[^>]*>([^<]+)</(?:[A-Za-z0-9_]+:)?href>"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return 0

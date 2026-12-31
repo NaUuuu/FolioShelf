@@ -21,7 +21,7 @@ struct ServerSetupView: View {
     @State private var showWebDAVRestoreSheet: Bool = false
     @State private var isRestoringBackup: Bool = false
     @State private var pendingRestorePayload: FolioShelfBackupPayload? = nil
-    @State private var pendingRestoreWebDAV: (config: WebDAVBackupConfig, password: String)? = nil
+    @State private var pendingRestoreSource: BackupSyncManager.WebDAVRestoreSource? = nil
     @State private var showRestoreConfirm: Bool = false
     @State private var restoreStatusMessage: String? = nil
 
@@ -229,9 +229,9 @@ struct ServerSetupView: View {
         .sheet(isPresented: $showWebDAVRestoreSheet) {
             WebDAVBackupSheet(
                 mode: .restore,
-                onRestoredPayload: { payload, cfg, pwd in
+                onRestoredPayload: { payload, src in
                     pendingRestorePayload = payload
-                    pendingRestoreWebDAV = (cfg, pwd)
+                    pendingRestoreSource = src
                     showRestoreConfirm = true
                 },
                 onBoundSuccess: nil
@@ -242,10 +242,10 @@ struct ServerSetupView: View {
         .alert("确认从云备份恢复？", isPresented: $showRestoreConfirm, presenting: pendingRestorePayload) { payload in
             Button("取消", role: .cancel) {
                 pendingRestorePayload = nil
-                pendingRestoreWebDAV = nil
+                pendingRestoreSource = nil
             }
             Button("立即恢复并登录") {
-                Task { await executeRestore(payload: payload, webdavSource: pendingRestoreWebDAV) }
+                Task { await executeRestore(payload: payload, source: pendingRestoreSource) }
             }
         } message: { payload in
             let df = DateFormatter()
@@ -270,7 +270,7 @@ struct ServerSetupView: View {
         do {
             let payload = try await backupManager.inspectLocalJSONBackup(at: url)
             pendingRestorePayload = payload
-            pendingRestoreWebDAV = nil
+            pendingRestoreSource = nil
             showRestoreConfirm = true
         } catch {
             FolioHaptics.error()
@@ -280,19 +280,19 @@ struct ServerSetupView: View {
 
     private func executeRestore(
         payload: FolioShelfBackupPayload,
-        webdavSource: (config: WebDAVBackupConfig, password: String)?
+        source: BackupSyncManager.WebDAVRestoreSource?
     ) async {
         isRestoringBackup = true
         restoreStatusMessage = nil
         defer {
             isRestoringBackup = false
             pendingRestorePayload = nil
-            pendingRestoreWebDAV = nil
+            pendingRestoreSource = nil
         }
 
         let summary = await backupManager.restore(
             payload: payload,
-            webdavSource: webdavSource,
+            webdavSource: source,
             appState: appState,
             autoDownloadShelfBooks: true
         )

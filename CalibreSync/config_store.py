@@ -52,6 +52,11 @@ class SyncConfig:
     reconcile_interval_minutes: int = 15
     upload_workers: int = 2
     delete_remote_orphans: bool = True
+    lan_backup_enabled: bool = True
+    lan_backup_dir: str = ""
+    lan_backup_port: int = 22021
+    lan_backup_username: str = "admin"
+    lan_backup_password: str = ""
     ignored_patterns: List[str] = field(default_factory=lambda: [
         "metadata.db-wal",
         "metadata.db-shm",

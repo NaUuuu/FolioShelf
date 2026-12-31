@@ -23,7 +23,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from config_store import SyncConfig, get_app_dir
-from openlist_client import OpenListClient, OpenListError, RemoteEntry
+from openlist_client import OpenListAuthError, OpenListClient, OpenListError, RemoteEntry
 from state_db import SyncStateDB, compute_file_md5, snapshot_sqlite_db
 
 
@@ -82,6 +82,7 @@ class CalibreSyncEngine:
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set when paused
+        self._auth_halted_event = threading.Event()  # stops retry spam on 401/429
         self._wake_event = threading.Event()
 
         self._pending_lock = threading.Lock()
@@ -123,6 +124,7 @@ class CalibreSyncEngine:
     def update_config(self, new_config: SyncConfig) -> None:
         self.config = new_config
         self._client = None
+        self._auth_halted_event.clear()
         self._restart_watcher()
         self._log("配置已更新")
         self.trigger_full_sync(remote_audit=False)
@@ -163,6 +165,7 @@ class CalibreSyncEngine:
             self._log("同步已恢复")
 
     def trigger_full_sync(self, remote_audit: bool = True) -> None:
+        self._auth_halted_event.clear()
         with self._pending_lock:
             self._force_full_scan = True
             if remote_audit:
@@ -243,6 +246,8 @@ class CalibreSyncEngine:
             if self._pause_event.is_set():
                 self._emit_status(state="已暂停", speed_bps=0.0)
                 continue
+            if self._auth_halted_event.is_set():
+                continue
 
             if not self.config.library_path or not Path(self.config.library_path).is_dir():
                 self._emit_status(state="未配置书库路径")
@@ -289,6 +294,15 @@ class CalibreSyncEngine:
                     last_reconcile = time.monotonic()
                 else:
                     self._run_incremental(dirty_batch)
+            except OpenListAuthError as exc:
+                self._auth_halted_event.set()
+                self._log(f"认证失败（已停止自动重试，避免触发 429 锁定）: {exc}")
+                self._emit_status(
+                    state="OpenList 账号密码错误（请在设置页核对后保存）",
+                    last_error=str(exc),
+                    error_count=self.get_status().error_count + 1,
+                    speed_bps=0.0,
+                )
             except OpenListError as exc:
                 if self._is_cancelled():
                     continue
